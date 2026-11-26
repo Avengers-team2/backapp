@@ -104,6 +104,7 @@ environment.yaml
 
 # Cache
 src/app/data/analysis_input/brand_cache.json
+src/app/data/brand_cache.json
 
 # ML 모델 가중치/피처 (용량 큼, 커밋 금지)
 src/app/weight/

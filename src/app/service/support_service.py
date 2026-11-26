@@ -19,6 +19,7 @@ RESULT_LIMIT = 60
 SUMMARY_LENGTH = 120
 
 STATUS_WORDS: dict[str, list[str]] = {
+    "창업 예정": ["예비"],
     "예비 창업자": ["예비"],
     "운영 중": ["소상공인", "기창업", "운영"],
     "폐업 예정": ["재기", "재창업", "폐업"],
