@@ -15,7 +15,7 @@ log = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 30 * 60
 RETRY_AFTER_SECONDS = 60
-RESULT_LIMIT = 60
+RESULT_LIMIT = 300
 SUMMARY_LENGTH = 120
 
 STATUS_WORDS: dict[str, list[str]] = {
@@ -37,31 +37,39 @@ _rows: list[dict] = []
 _fetched_at = 0.0
 _failed_at = 0.0
 _lock = asyncio.Lock()
+_refreshing: asyncio.Task | None = None
+
+
+async def _refresh() -> None:
+    global _rows, _fetched_at, _failed_at
+    try:
+        results = await collect_all()
+    except CollectError:
+        _failed_at = time.monotonic()
+        return
+    rows = [row for source_rows in results.values() for row in source_rows]
+    if not rows:
+        _failed_at = time.monotonic()
+        return
+    _rows = rows
+    _fetched_at = time.monotonic()
+    log.info("지원사업 공고 %d건 로드", len(rows))
 
 
 async def load_programs() -> list[dict]:
-    global _rows, _fetched_at, _failed_at
-    if _rows and time.monotonic() - _fetched_at < CACHE_TTL_SECONDS:
+    global _refreshing
+    if _rows:
+        if time.monotonic() - _fetched_at >= CACHE_TTL_SECONDS and (_refreshing is None or _refreshing.done()):
+            _refreshing = asyncio.create_task(_refresh())
         return _rows
     async with _lock:
-        if _rows and time.monotonic() - _fetched_at < CACHE_TTL_SECONDS:
+        if _rows:
             return _rows
-        if not _rows and _failed_at and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
+        if _failed_at and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        try:
-            results = await collect_all()
-        except CollectError:
-            _failed_at = time.monotonic()
-            raise
-        rows = [row for source_rows in results.values() for row in source_rows]
-        if not rows:
-            _failed_at = time.monotonic()
-            if _rows:
-                return _rows
+        await _refresh()
+        if not _rows:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        _rows = rows
-        _fetched_at = time.monotonic()
-        log.info("지원사업 공고 %d건 로드", len(rows))
         return _rows
 
 

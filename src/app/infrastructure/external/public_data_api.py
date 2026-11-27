@@ -9,7 +9,7 @@ DB 저장은 하지 않음 → AnnouncementRepository.upsert_announcements 에�
   mss       중소벤처기업부 사업공고                       XML    조건 필드 없음, 최신순
   bizinfo   기업마당 지원사업공고 (중기부·지자체 통합)     JSON   분야·대상·해시태그(지역) 있음
 """
-
+import asyncio
 import logging
 import xml.etree.ElementTree as ET
 from datetime import date
@@ -287,11 +287,15 @@ async def collect_all(sources: list[str] | None = None) -> dict[str, list[Row]]:
         raise CollectError("DATA_GO_KR_API_KEY 가 backapp/.env 에 없습니다.")
 
     results: dict[str, list[Row]] = {}
+    names = sources or list(COLLECTORS)
     async with httpx.AsyncClient(timeout=60) as client:
-        for name in sources or list(COLLECTORS):
-            try:
-                results[name] = await COLLECTORS[name](client)
-                log.info("[%s] %d건 수집", name, len(results[name]))
-            except (CollectError, httpx.HTTPError) as e:
-                log.error("[%s] 수집 실패: %s", name, e)
+        outcomes = await asyncio.gather(*(COLLECTORS[name](client) for name in names), return_exceptions=True)
+    for name, outcome in zip(names, outcomes):
+        if isinstance(outcome, (CollectError, httpx.HTTPError)):
+            log.error("[%s] 수집 실패: %s", name, outcome)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+        else:
+            results[name] = outcome
+            log.info("[%s] %d건 수집", name, len(outcome))
     return results
