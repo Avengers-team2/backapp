@@ -18,7 +18,7 @@ class ReportJobVO(BaseModel):
     report_job_error_message: str | None = None
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, from_attributes=True)
-            
+
 
 # DTO
 # 업로드·상태 조회·목록 응답 (파일 저장 경로와 해시는 화면에 내보내지 않는다)

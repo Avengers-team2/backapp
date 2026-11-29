@@ -1,6 +1,7 @@
 import io
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -9,11 +10,9 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfgen import canvas as rl_canvas
-from pathlib import Path
-
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.schema.report_ai_schema import ReportAiResult
@@ -50,14 +49,22 @@ MINT_LIGHT = colors.HexColor("#E8F5F2")
 # 등급·결과별 글자색 (한눈에 보기, 표에서 사용)
 GRADE_COLORS = {
     "우수": "#1F8A7A",
-    "보통": "#14213D",
+    "보통": "#2563EB",
     "미흡": "#C2410C",
     "매우 미흡": "#B91C1C",
+}
+# 등급별 연한 배경색 (종합 점수 카드, 등급 배지 칸)
+GRADE_BG = {
+    "우수": "#E8F5F2",
+    "보통": "#EAF1FE",
+    "미흡": "#FFF1E6",
+    "매우 미흡": "#FDECEC",
 }
 RESULT_COLORS = {
     "일치": "#1F8A7A",
     "불일치": "#B91C1C",
     "근거 누락": "#C2410C",
+    "참고": "#2563EB",
 }
 
 ITEM_LABELS = {
@@ -72,7 +79,7 @@ ITEM_LABELS = {
 STYLES = {
     "title": ParagraphStyle("title", fontName=FONT_BOLD, fontSize=20, leading=28, textColor=NAVY),
     "meta": ParagraphStyle("meta", fontName=FONT, fontSize=9, leading=14, textColor=GRAY),
-    "h2": ParagraphStyle("h2", fontName=FONT_BOLD, fontSize=13, leading=20, textColor=NAVY, spaceBefore=14, spaceAfter=6),
+    "h2": ParagraphStyle("h2", fontName=FONT_BOLD, fontSize=13, leading=20, textColor=NAVY, spaceBefore=14, spaceAfter=6, keepWithNext=1),
     "h3": ParagraphStyle("h3", fontName=FONT_BOLD, fontSize=11, leading=17, textColor=MINT, spaceBefore=10, spaceAfter=3),
     "label": ParagraphStyle("label", fontName=FONT_BOLD, fontSize=9.5, leading=15, textColor=NAVY, spaceBefore=3),
     "body": ParagraphStyle("body", fontName=FONT, fontSize=9.5, leading=15, alignment=TA_LEFT),
@@ -84,7 +91,9 @@ STYLES = {
     "glance_value": ParagraphStyle("glance_value", fontName=FONT_BOLD, fontSize=11, leading=15, alignment=TA_CENTER),
     "glance_score": ParagraphStyle("glance_score", fontName=FONT, fontSize=8.5, leading=12, textColor=GRAY, alignment=TA_CENTER),
     "total_label": ParagraphStyle("total_label", fontName=FONT, fontSize=9, leading=13, textColor=GRAY),
-    "total_value": ParagraphStyle("total_value", fontName=FONT_BOLD, fontSize=22, leading=28, textColor=NAVY),
+    "total_value": ParagraphStyle("total_value", fontName=FONT_BOLD, fontSize=26, leading=32, textColor=NAVY),
+    "badge": ParagraphStyle("badge", fontName=FONT_BOLD, fontSize=15, leading=20, textColor=colors.white, alignment=TA_CENTER),
+    "badge_small": ParagraphStyle("badge_small", fontName=FONT_BOLD, fontSize=8.5, leading=12, textColor=colors.white, alignment=TA_CENTER),
 }
 
 
@@ -101,6 +110,25 @@ def _colored(text, color_hex, style="cell_bold"):
     return Paragraph(f'<font color="{color_hex}">{escape(_nfc(text))}</font>', STYLES[style])
 
 
+def _grade_color(grade) -> str:
+    return GRADE_COLORS.get(grade or "", "#14213D")
+
+
+# 등급 배지: 등급 색 바탕 + 흰 글자 (종합 등급, 항목별 평가 표에서 사용)
+def _badge(grade, style="badge", width=None):
+    badge = Table([[_p(grade or "-", style)]], colWidths=[width] if width else None)
+    badge.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(_grade_color(grade))),
+        ("ROUNDEDCORNERS", [4, 4, 4, 4]),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    badge.hAlign = "LEFT"
+    return badge
+
+
 def _bullets(lines, style="body"):
     return [_p(f"· {line}", style) for line in lines if line]
 
@@ -108,7 +136,7 @@ def _bullets(lines, style="body"):
 def _table(header, rows, col_widths):
     # rows 안의 값은 글자(str)이거나 이미 만든 Paragraph
     data = [[_p(h, "cell_head") for h in header]]
-    data += [[c if isinstance(c, Paragraph) else _p(c, "cell") for c in row] for row in rows]
+    data += [[c if isinstance(c, (Paragraph, Table)) else _p(c, "cell") for c in row] for row in rows]
     table = Table(data, colWidths=col_widths, repeatRows=1)
     table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), NAVY),
@@ -128,28 +156,32 @@ def _glance(result: ReportAiResult, width: float):
     total = result.total_score
     t_grade = total_grade(total)
 
-    # 종합 점수 · 종합 등급
+    # 종합 점수 · 종합 등급 (등급 색을 포인트 컬러로 사용)
+    color = _grade_color(t_grade)
+    score_text = f'<font color="{color}">{total}</font><font size="12" color="{color}">점</font>' if total is not None else "-"
     total_table = Table(
         [[
-            [_p("종합 점수", "total_label"), _p(f"{total}점" if total is not None else "-", "total_value")],
-            [_p("종합 등급", "total_label"),
-             _colored(t_grade or "-", GRADE_COLORS.get(t_grade or "", "#14213D"), "total_value")],
+            [_p("종합 점수", "total_label"), Paragraph(score_text, STYLES["total_value"])],
+            [_p("종합 등급", "total_label"), Spacer(1, 1.5 * mm), _badge(t_grade, "badge", width * 0.13)],
             _p("항목별 1~5단계 평가를 100점으로 환산하고, 항목 가중치(아이템·시장·수익성 20, 마케팅·운영 15, 위험 10)를 반영한 점수입니다.", "small"),
         ]],
-        colWidths=[width * 0.2, width * 0.2, width * 0.6],
+        colWidths=[width * 0.22, width * 0.2, width * 0.58],
     )
     total_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(GRADE_BG.get(t_grade or "", "#F3F6F8"))),
+        ("LINEBEFORE", (0, 0), (0, -1), 4, colors.HexColor(color)),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (0, -1), 0),
-        ("LINEAFTER", (0, 0), (1, -1), 0.5, LINE),
-        ("LEFTPADDING", (1, 0), (-1, -1), 12),
+        ("TOPPADDING", (0, 0), (-1, -1), 10),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
+        ("LEFTPADDING", (0, 0), (-1, -1), 14),
+        ("LINEAFTER", (0, 0), (1, -1), 0.5, colors.white),
     ]))
 
     # 항목별: 이름 / 등급 / 점수 (6칸)
     items = llm.items
     count = max(len(items), 1)
     names = [_p(ITEM_LABELS.get(i.item_key, i.item_key), "glance_label") for i in items]
-    values = [_colored(grades.get(i.item_key, "-"), GRADE_COLORS.get(grades.get(i.item_key, ""), "#14213D"), "glance_value")
+    values = [_colored(grades.get(i.item_key, "-"), _grade_color(grades.get(i.item_key)), "glance_value")
               for i in items]
     scores = [_p(f"{item_score(i.score)}점", "glance_score") for i in items]
 
@@ -171,6 +203,22 @@ def _glance(result: ReportAiResult, width: float):
         "small",
     )
     return [total_table, Spacer(1, 4 * mm), grade_table, Spacer(1, 2 * mm), summary]
+
+
+# 항목별 상세 평가 한 덩어리 (항목 이름·등급·점수, 원문 근거, 잘된 점, 보완할 점). 쪽이 중간에 끊기지 않게 묶는다.
+def _item_detail(item, grade):
+    block = [Paragraph(
+        f'{escape(ITEM_LABELS.get(item.item_key, item.item_key))}  '
+        f'<font color="{_grade_color(grade)}">{escape(grade or "-")} · {item_score(item.score)}점</font>',
+        ParagraphStyle("h3_item", parent=STYLES["h3"], textColor=NAVY))]
+    if item.evidence.quote:
+        page = f" (p.{item.evidence.page})" if item.evidence.page else ""
+        block += [_p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
+    if item.strengths:
+        block += [_p("잘된 점", "label")] + _bullets(item.strengths)
+    if item.gaps:
+        block += [_p("보완할 점", "label")] + _bullets(item.gaps)
+    return KeepTogether(block)
 
 
 # 모든 쪽 아래에 "StartFit 기획서 AI 검토 보고서 · 1 / 4" 표시
@@ -242,8 +290,8 @@ def build_report_pdf(result: ReportAiResult, source_file_name: str) -> bytes:
         rows = [
             [
                 ITEM_LABELS.get(item.item_key, item.item_key),
-                _colored(grades.get(item.item_key, "-"), GRADE_COLORS.get(grades.get(item.item_key, ""), "#14213D")),
-                f"{item_score(item.score)}점",
+                _badge(grades.get(item.item_key), "badge_small", width * 0.085),
+                _colored(f"{item_score(item.score)}점", _grade_color(grades.get(item.item_key))),
                 item.evidence.judgment,
             ]
             for item in llm.items
@@ -255,15 +303,7 @@ def build_report_pdf(result: ReportAiResult, source_file_name: str) -> bytes:
         # 항목별 상세는 새 쪽에서 시작
         story += [PageBreak(), _p("항목별 상세 평가", "h2")]
         for item in llm.items:
-            block = [_p(f"{ITEM_LABELS.get(item.item_key, item.item_key)} · {grades.get(item.item_key, '-')} ({item_score(item.score)}점)", "h3")]
-            if item.evidence.quote:
-                page = f" (p.{item.evidence.page})" if item.evidence.page else ""
-                block += [_p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
-            if item.strengths:
-                block += [_p("잘된 점", "label")] + _bullets(item.strengths)
-            if item.gaps:
-                block += [_p("보완할 점", "label")] + _bullets(item.gaps)
-            story += [KeepTogether(block)]
+            story += [_item_detail(item, grades.get(item.item_key))]
 
     # 3. 재무 검산
     if result.finance_checks:
