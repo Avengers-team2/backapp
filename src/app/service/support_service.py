@@ -158,7 +158,7 @@ class SupportService:
 
         today = date.today()
         word = _normalize(keyword)
-        rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope)]
+        rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope) and _in_seoul(r)]
         rows.sort(key=_deadline_key)
 
         if input_id is not None:
