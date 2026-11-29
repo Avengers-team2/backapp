@@ -13,13 +13,12 @@ from app.enum.report_enum import ReportStatus
 from app.enum.s3_enum import S3Folder
 from app.infrastructure.postgresql import AsyncSessionLocal
 from app.model.report_job_model import ReportJob
+from app.repository.report_export_repository import ReportExportRepository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
 from app.schema.common_schema import PageResponseDTO
 from app.schema.report_job_schema import ReportJobResponseDTO
-from app.service.s3_service import S3Service, get_s3_service
-from app.service.s3_service import AWS_S3_BUCKET
-from app.repository.report_export_repository import ReportExportRepository
 from app.service.report_ai_service import analyze_report
+from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_score_util import apply_finance_cap
 from app.util.report_text_util import extract_report_text, has_enough_text
@@ -181,17 +180,7 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             # 3단계: 검토 결과 정리 → 검토 보고서 PDF 만들기 → S3 저장 → report_export 기록
             await repo.update_status(report_job_id, ReportStatus.SUMMARIZING)
             result = apply_finance_cap(result)   # 재무 불일치 시 수익성 최대 '보통' (합의 기준)
-            pdf_bytes = await asyncio.to_thread(build_report_pdf, result, job.report_job_file_name)
-
-            stem = os.path.splitext(job.report_job_file_name)[0]
-            today = datetime.now().strftime("%Y/%m/%d")
-            export_key = f"{S3Folder.REPORT.value}/{today}/export/{uuid.uuid4()}/검토보고서_{stem}.pdf"
-            await s3_service.s3_client.put_object(
-                Bucket=AWS_S3_BUCKET,
-                Key=export_key,
-                Body=pdf_bytes,
-                ContentType="application/pdf",
-            )
+            export_key = await save_report_pdf(s3_service, result, job.report_job_file_name)
             await export_repo.create_export(report_job_id, export_key, result.model_dump(mode="json"))
 
             await repo.update_status(report_job_id, ReportStatus.COMPLETED)
@@ -204,6 +193,22 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             traceback.print_exc()   # 원인은 서버 터미널에서 확인
             await db.rollback()
             await repo.update_status(report_job_id, ReportStatus.FAILED, failure_message(e))
+
+
+# 검토 결과로 보고서 PDF를 만들어 S3에 올리고, 저장된 S3 경로(key)를 돌려준다.
+async def save_report_pdf(s3_service: S3Service, result, source_file_name: str) -> str:
+    pdf_bytes = await asyncio.to_thread(build_report_pdf, result, source_file_name)
+
+    stem = os.path.splitext(source_file_name)[0]
+    today = datetime.now().strftime("%Y/%m/%d")
+    export_key = f"{S3Folder.REPORT.value}/{today}/export/{uuid.uuid4()}/검토보고서_{stem}.pdf"
+    await s3_service.s3_client.put_object(
+        Bucket=AWS_S3_BUCKET,
+        Key=export_key,
+        Body=pdf_bytes,
+        ContentType="application/pdf",
+    )
+    return export_key
 
 
 # 화면에 그대로 보여 줄 실패 사유가 있는 경우

@@ -1,6 +1,7 @@
 import io
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
@@ -9,11 +10,9 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfgen import canvas as rl_canvas
-from pathlib import Path
-
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.schema.report_ai_schema import ReportAiResult
@@ -182,7 +181,7 @@ def _glance(result: ReportAiResult, width: float):
     items = llm.items
     count = max(len(items), 1)
     names = [_p(ITEM_LABELS.get(i.item_key, i.item_key), "glance_label") for i in items]
-    values = [_colored(grades.get(i.item_key, "-"), GRADE_COLORS.get(grades.get(i.item_key, ""), "#14213D"), "glance_value")
+    values = [_colored(grades.get(i.item_key, "-"), _grade_color(grades.get(i.item_key)), "glance_value")
               for i in items]
     scores = [_p(f"{item_score(i.score)}점", "glance_score") for i in items]
 
@@ -204,6 +203,22 @@ def _glance(result: ReportAiResult, width: float):
         "small",
     )
     return [total_table, Spacer(1, 4 * mm), grade_table, Spacer(1, 2 * mm), summary]
+
+
+# 항목별 상세 평가 한 덩어리 (항목 이름·등급·점수, 원문 근거, 잘된 점, 보완할 점). 쪽이 중간에 끊기지 않게 묶는다.
+def _item_detail(item, grade):
+    block = [Paragraph(
+        f'{escape(ITEM_LABELS.get(item.item_key, item.item_key))}  '
+        f'<font color="{_grade_color(grade)}">{escape(grade or "-")} · {item_score(item.score)}점</font>',
+        ParagraphStyle("h3_item", parent=STYLES["h3"], textColor=NAVY))]
+    if item.evidence.quote:
+        page = f" (p.{item.evidence.page})" if item.evidence.page else ""
+        block += [_p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
+    if item.strengths:
+        block += [_p("잘된 점", "label")] + _bullets(item.strengths)
+    if item.gaps:
+        block += [_p("보완할 점", "label")] + _bullets(item.gaps)
+    return KeepTogether(block)
 
 
 # 모든 쪽 아래에 "StartFit 기획서 AI 검토 보고서 · 1 / 4" 표시
@@ -288,19 +303,7 @@ def build_report_pdf(result: ReportAiResult, source_file_name: str) -> bytes:
         # 항목별 상세는 새 쪽에서 시작
         story += [PageBreak(), _p("항목별 상세 평가", "h2")]
         for item in llm.items:
-            g = grades.get(item.item_key)
-            block = [Paragraph(
-                f'{escape(ITEM_LABELS.get(item.item_key, item.item_key))}  '
-                f'<font color="{_grade_color(g)}">{escape(g or "-")} · {item_score(item.score)}점</font>',
-                ParagraphStyle("h3_item", parent=STYLES["h3"], textColor=NAVY))]
-            if item.evidence.quote:
-                page = f" (p.{item.evidence.page})" if item.evidence.page else ""
-                block += [_p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
-            if item.strengths:
-                block += [_p("잘된 점", "label")] + _bullets(item.strengths)
-            if item.gaps:
-                block += [_p("보완할 점", "label")] + _bullets(item.gaps)
-            story += [KeepTogether(block)]
+            story += [_item_detail(item, grades.get(item.item_key))]
 
     # 3. 재무 검산
     if result.finance_checks:
