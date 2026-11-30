@@ -10,6 +10,7 @@ from app.util.report_specificity_util import is_specific
 from app.util.report_model_feedback_util import (build_final_opinion, build_item_gaps, build_item_strengths,
     build_key_strengths, build_summary)
 from app.util.report_finance_extract_util import extract_finance
+from app.service.report_narrative_service import apply_narrative, build_narrative_context, write_narrative_with_llm
 from app.util.report_finance_util import (build_finance_checks, build_finance_suggestions, build_grades,
     calc_total_score, cap_profit_score, total_to_grade, PROFIT_ITEM_KEY, PROFIT_MAX_SCORE_WHEN_MISMATCH)
 
@@ -196,6 +197,11 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
     llm_output.key_strengths = build_key_strengths(llm_output.items, ITEM_NAMES, specific_counts)
     has_mismatch = any(check.result == "불일치" for check in finance_checks)
     llm_output.final_opinion = build_final_opinion(llm_output.items, ITEM_NAMES, has_mismatch)
+
+    # 문장 보강: 점수·검산은 그대로 두고 문장만 Gemini로 다시 쓴다 (실패하면 위 규칙 문장 그대로)
+    context = build_narrative_context(text, paragraphs, preds, llm_output, finance_checks, ITEM_NAMES)
+    apply_narrative(llm_output, await write_narrative_with_llm(context))
+
     grades = build_grades(llm_output.items)
     total_score = calc_total_score(llm_output.items)
     total_grade = total_to_grade(total_score)
@@ -217,6 +223,9 @@ async def extract_finance_for_model(text: str, paragraphs: list[tuple[int | None
         finance = await structured_llm.ainvoke(messages)
         if finance is None:
             raise ValueError("Gemini 재무 응답이 비어 있음")
+        # 응답은 왔지만 숫자가 하나도 없으면(모든 칸이 null·빈 목록) 실패로 보고 규칙 추출로 넘어간다
+        if not any(value not in (None, []) for value in finance.model_dump().values()):
+            raise ValueError("Gemini 재무 응답에 숫자가 하나도 없음")
         return finance, "Gemini 추출"
     except Exception as e:
         print(f"[재무 추출] Gemini 실패, 규칙 추출로 대신함: {type(e).__name__}: {e}")
