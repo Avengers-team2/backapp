@@ -1,0 +1,159 @@
+import os
+import re
+from pathlib import Path
+
+from app.infrastructure.llm import get_llm
+from app.schema.report_ai_schema import FinanceCheck, ReportAiLlmOutput
+from app.schema.report_narrative_schema import ReportNarrative
+from app.util.report_finance_util import score_to_grade
+from app.util.report_model_feedback_util import check_elements
+from app.util.report_score_util import item_score
+from app.util.report_specificity_util import is_specific
+
+# ─────────────────────────────────────────
+# 모델 모드 문장 보강 (REVIEW_MODE=model)
+# 흐름: ① 입력 만들기 → ② Gemini 호출 → ③ 규칙 결과에 합치기
+# - 점수·등급·재무 검산은 모델과 규칙이 정한다. Gemini는 문장만 쓴다.
+# - Gemini가 실패하면 규칙으로 만든 문장을 그대로 쓴다.
+# 출력 형식: schema/report_narrative_schema.py / 지시문: llm_prompt/startfit_narrative_prompt.md
+# ─────────────────────────────────────────
+
+NARRATIVE_PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm_prompt" / "startfit_narrative_prompt.md"
+
+DOC_HEAD_LEN = 600         # [문서 앞부분]으로 넘길 글자 수 (사업명·지역·업종 파악용)
+PARAGRAPHS_PER_ITEM = 3    # 항목마다 넘길 대표 문단 수
+PARAGRAPH_LEN = 300        # 대표 문단 하나의 최대 글자 수 (너무 길면 자른다)
+
+
+def _cut(text: str, limit: int) -> str:
+    text = " ".join(text.split())   # 줄바꿈·여러 칸 공백을 한 칸으로
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+# ① 입력 만들기: Gemini에 보낼 <review> 자료
+# - paragraphs: split_report_paragraphs 결과 [(쪽 번호, 목차 제목, 문단), ...]
+# - preds: predict_paragraphs 결과 [(항목 key, 확률), ...] (paragraphs와 같은 순서)
+# - llm_output: 규칙으로 완성된 결과 (점수 상한까지 적용된 최종 점수)
+# - item_names: 항목 key → 한국어 이름 (report_ai_service.ITEM_NAMES)
+def build_narrative_context(
+    text: str,
+    paragraphs: list[tuple[int | None, str, str]],
+    preds: list[tuple[str, float]],
+    llm_output: ReportAiLlmOutput,
+    finance_checks: list[FinanceCheck],
+    item_names: dict[str, str],
+) -> str:
+    head = re.sub(r"\[p\.\d+\]\s*", "", text)   # PDF 쪽 표시([p.1])는 빼고 앞부분만
+    lines = ["<review>", "[문서 앞부분]", _cut(head, DOC_HEAD_LEN), ""]
+
+    lines.append("[항목]")
+    for item in llm_output.items:
+        key = item.item_key
+        # 이 항목으로 분류된 문단: 구체적인 문단(숫자·근거가 있는 문단) 먼저, 그다음 확률이 높은 순서
+        matched = [(page, para, prob) for (page, _, para), (label, prob) in zip(paragraphs, preds) if label == key]
+        matched.sort(key=lambda m: (not is_specific(m[1]), -m[2]))
+        present, missing = check_elements(key, [m[1] for m in matched])
+
+        lines.append(f"- 항목 key: {key} / 이름: {item_names.get(key, key)} / "
+                     f"점수: {item_score(item.score)}점 / 등급: {score_to_grade(item.score)}")
+        if matched:
+            lines.append("  대표 문단:")
+            for page, para, _ in matched[:PARAGRAPHS_PER_ITEM]:
+                where = f"p.{page} " if page else ""
+                lines.append(f"    · {where}{_cut(para, PARAGRAPH_LEN)}")
+        else:
+            lines.append("  대표 문단: 없음 (이 항목으로 분류된 문단을 찾지 못함)")
+        lines.append(f"  있는 요소: {', '.join(present) or '없음'}")
+        lines.append(f"  빠진 요소: {', '.join(missing) or '없음'}")
+    lines.append("")
+
+    lines.append("[재무 검산]")
+    for check in finance_checks:
+        detail = " / ".join(part for part in (check.original and f"원문 {check.original}",
+                                              check.formula and f"검산 {check.formula}") if part)
+        lines.append(f"- {check.label}: {check.result}" + (f" ({detail})" if detail else ""))
+    lines.append("")
+
+    lines.append("[개선 제안]")
+    for s in llm_output.suggestions:
+        lines.append(f"- [{s.priority}] {s.problem} → {s.action}")
+    if not llm_output.suggestions:
+        lines.append("- 없음")
+
+    lines.append("</review>")
+    return "\n".join(lines)
+
+
+# ② Gemini 호출: <review> 자료를 보내고 ReportNarrative 형식으로 문장을 받는다
+# - .env의 REVIEW_NARRATIVE가 "rule"이면 Gemini를 부르지 않는다 (하루 한도 아끼기·테스트용, 없으면 "llm")
+# - 실패하면(503·429·형식 오류 등) None → 규칙 문장을 그대로 쓴다 (재무 추출과 같은 방식)
+async def write_narrative_with_llm(context: str) -> ReportNarrative | None:
+    if os.getenv("REVIEW_NARRATIVE", "llm") == "rule":
+        return None
+
+    try:
+        system_prompt = NARRATIVE_PROMPT_PATH.read_text(encoding="utf-8")
+        structured_llm = get_llm().with_structured_output(ReportNarrative)
+        messages = [
+            ("system", system_prompt),
+            ("human", context),
+        ]
+        narrative = await structured_llm.ainvoke(messages)
+        if narrative is None:
+            raise ValueError("Gemini 문장 응답이 비어 있음")
+        return narrative
+    except Exception as e:
+        print(f"[문장 보강] Gemini 실패, 규칙 문장을 그대로 씀: {type(e).__name__}: {e}")
+        return None
+
+
+MAX_LIST = 3   # 잘된 점·보완할 점·핵심 강점 최대 개수
+
+# 규칙이 붙인 "점수 상한 이유" 문장 (report_ai_service가 수익성 gaps에 추가). Gemini 문장으로 바꿔도 꼭 남긴다.
+KEEP_GAP_MARK = "등급까지만 인정"
+
+
+def _text(value: str) -> str | None:
+    value = (value or "").strip()
+    return value or None
+
+
+def _items(values: list[str]) -> list[str]:
+    return [v.strip() for v in values if v and v.strip()][:MAX_LIST]
+
+
+# ③ 합치기: Gemini 문장 중 비어 있지 않은 것만 규칙 결과(llm_output)에 덮어쓴다
+# - 바꾸는 것: 사업 아이템, 창업 유형, 총평, 핵심 강점, 최종 의견, 항목별 의견·잘된 점·보완할 점
+# - 바꾸지 않는 것: 점수, 원문 근거(인용·쪽 번호), 개선 제안, 재무 수치·검산
+def apply_narrative(llm_output: ReportAiLlmOutput, narrative: ReportNarrative | None) -> bool:
+    if narrative is None:
+        return False   # Gemini 실패 → 규칙 문장 그대로
+
+    # 규칙 총평 앞에 붙어 있던 "(재무 수치: Gemini 추출 / 규칙 추출 …)" 표시는 새 총평 뒤에 남긴다
+    source = re.search(r"\(재무 수치: (?:[^()]|\([^()]*\))*\)", llm_output.summary or "")   # 괄호 안 괄호까지
+
+    for field in ("business_item", "startup_type", "summary", "final_opinion"):
+        value = _text(getattr(narrative, field))
+        if value:
+            setattr(llm_output, field, value)
+
+    if source and source.group(0) not in llm_output.summary:
+        llm_output.summary = f"{llm_output.summary} {source.group(0)}"
+
+    if _items(narrative.key_strengths):
+        llm_output.key_strengths = _items(narrative.key_strengths)
+
+    written = {n.item_key: n for n in narrative.items}
+    for item in llm_output.items:
+        n = written.get(item.item_key)
+        if n is None:
+            continue   # Gemini가 빠뜨린 항목은 규칙 문장 그대로
+        if _text(n.judgment):
+            item.evidence.judgment = _text(n.judgment)
+        if _items(n.strengths):
+            item.strengths = _items(n.strengths)
+        if _items(n.gaps):
+            kept = [g for g in item.gaps if KEEP_GAP_MARK in g]   # 점수 상한 이유는 남긴다
+            item.gaps = _items(n.gaps) + kept
+
+    return True
