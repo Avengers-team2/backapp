@@ -76,7 +76,7 @@ class ReportJobRepository:
         await self.db.execute(query)
         await self.db.commit()
 
-    # 7. 다시 검토하기: 실패한 요청을 처음 단계로 되돌림 (에러 메시지·완료 일시 비움)
+    # 6. 다시 검토하기: 실패한 요청을 처음 단계로 되돌림 (에러 메시지·완료 일시 비움)
     async def reset_for_retry(self, report_job_id: int) -> None:
         query = (
             update(ReportJob)
@@ -90,7 +90,7 @@ class ReportJobRepository:
         await self.db.execute(query)
         await self.db.commit()
 
-    # 6. 검토 요청 삭제
+    # 7. 검토 요청 삭제
     async def delete_job(self, report_job_id: int) -> None:
         query = delete(ReportJob).where(ReportJob.report_job_id == report_job_id)
         await self.db.execute(query)

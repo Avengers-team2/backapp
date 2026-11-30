@@ -3,6 +3,7 @@ import os
 from fastapi import Depends, HTTPException, status
 
 from app.enum.report_enum import ReportStatus
+from app.model.report_job_model import ReportJob
 from app.repository.report_export_repository import ReportExportRepository, get_report_export_repository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
 from app.schema.report_export_schema import (
@@ -13,10 +14,9 @@ from app.schema.report_export_schema import (
     ReportResultSuggestionDTO,
 )
 from app.schema.report_ai_schema import ReportAiResult
-from app.service.s3_service import AWS_S3_BUCKET
+from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_pdf_util import ITEM_LABELS
 from app.util.report_score_util import item_score, total_grade
-from app.service.s3_service import S3Service, get_s3_service
 
 DOWNLOAD_URL_EXPIRES_IN = 3600   # 다운로드 링크 유효 시간(초), s3_service.get_download_url과 동일
 
@@ -47,14 +47,11 @@ class ReportExportService:
 
     # 1. 검토 보고서 PDF 다운로드 링크 발급 (결과 화면의 'PDF 내려받기' 버튼)
     async def get_download_url(self, user_id: int, report_job_id: int) -> ReportExportDownloadDTO:
-        job = await self.report_job_repo.get_by_id(report_job_id)
-
-        if job is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "검토 요청을 찾을 수 없습니다.")
-        if job.user_id != user_id:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "본인의 검토 보고서만 내려받을 수 있습니다.")
-        if job.report_job_status != ReportStatus.COMPLETED:
-            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 끝난 기획서만 보고서를 내려받을 수 있습니다.")
+        await self._get_completed_job(
+            user_id, report_job_id,
+            forbidden_message="본인의 검토 보고서만 내려받을 수 있습니다.",
+            conflict_message="검토가 끝난 기획서만 보고서를 내려받을 수 있습니다."
+        )
 
         export = await self.report_export_repo.get_latest_by_job(report_job_id)
         if export is None:
@@ -68,17 +65,13 @@ class ReportExportService:
             expires_in=DOWNLOAD_URL_EXPIRES_IN
         )
 
-
     # 2. 검토 결과 조회 (결과 화면: 종합 점수, 항목별 점수, 보완할 점, 보고서 미리보기)
     async def get_result(self, user_id: int, report_job_id: int) -> ReportResultDTO:
-        job = await self.report_job_repo.get_by_id(report_job_id)
-
-        if job is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "검토 요청을 찾을 수 없습니다.")
-        if job.user_id != user_id:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "본인의 검토 결과만 볼 수 있습니다.")
-        if job.report_job_status != ReportStatus.COMPLETED:
-            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 끝난 기획서만 결과를 볼 수 있습니다.")
+        job = await self._get_completed_job(
+            user_id, report_job_id,
+            forbidden_message="본인의 검토 결과만 볼 수 있습니다.",
+            conflict_message="검토가 끝난 기획서만 결과를 볼 수 있습니다."
+        )
 
         export = await self.report_export_repo.get_latest_by_job(report_job_id)
         if export is None or not export.export_result_json:
@@ -140,6 +133,25 @@ class ReportExportService:
             pdf_size=pdf_size,
             original_url=original_url,
         )
+
+    # 본인 요청인지, 검토가 끝났는지 확인 (다운로드·결과 조회에서 같이 사용, 안내 문구만 다름)
+    async def _get_completed_job(
+        self,
+        user_id: int,
+        report_job_id: int,
+        forbidden_message: str,
+        conflict_message: str
+    ) -> ReportJob:
+        job = await self.report_job_repo.get_by_id(report_job_id)
+
+        if job is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "검토 요청을 찾을 수 없습니다.")
+        if job.user_id != user_id:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, forbidden_message)
+        if job.report_job_status != ReportStatus.COMPLETED:
+            raise HTTPException(status.HTTP_409_CONFLICT, conflict_message)
+
+        return job
 
 
 # 레포지토리 주입 팩토리 함수
