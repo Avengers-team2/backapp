@@ -16,4 +16,17 @@ class SubscriptionVO(BaseModel):
     subscription_cancel_requested_at: datetime | None = None
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, from_attributes=True)
-    
+
+
+# DTO
+# 내 구독 상태 응답 (GET /subscriptions/me, POST /subscriptions 응답)
+class SubscriptionResponseDTO(BaseModel):
+    subscription_id: int
+    subscription_status: SubscriptionStatus
+    subscription_current_period_start: datetime | None = None
+    subscription_current_period_end: datetime | None = None
+    subscription_cancel_at_period_end: bool
+    subscription_cancel_requested_at: datetime | None = None
+    is_active: bool = False  # DB 컬럼 아님, service에서 계산 (지금 이용 가능한지)
+
+    model_config = ConfigDict(from_attributes=True)
