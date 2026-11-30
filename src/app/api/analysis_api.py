@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Query, Depends, status
 from app.service.analysis_service import AnalysisService, get_analysis_service
+from app.schema.analysis_schema import SavedAnalysisDeleteDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.schema.analysis_input_schema import AnalysisInputCreateDTO
 from app.schema.user_schema import UserClaimDTO
@@ -126,7 +127,7 @@ async def search_franchises(
     )
 
 
-# 분석 실행 (저장된 조건으로 모델 예측·점수 계산 후 결과 저장). 이미 결과가 있으면 그대로 돌려준다.
+# 분석 실행 (저장된 조건 + 상권 통계로 모델 예측·항목별 점수 계산 후 결과 저장). 같은 조건이면 저장된 결과를 돌려준다.
 @router.post(
     "/{input_id}/run",
     summary="분석 실행",
@@ -142,7 +143,7 @@ async def run_analysis(
     return ApiResponseDTO(success=True, message="분석 성공", data=result)
 
 
-# 결과 화면 추가 정보 (업종 순위, 매출 추세·예측, 다른 업종 추천, 상권 비교, 프랜차이즈 비중)
+# 분석 결과 추가 정보 (업종 순위, 매출 추세, 다른 업종 추천, 구·서울 비교, 프랜차이즈 비중)
 @router.get(
     "/{input_id}/insights",
     summary="분석 결과 추가 정보",
@@ -158,20 +159,7 @@ async def get_analysis_insights(
     return ApiResponseDTO(success=True, message="추가 정보 조회 성공", data=data)
 
 
-# 분석 결과 조회
-@router.get(
-    "/{input_id}/result",
-    summary="분석 결과 조회",
-    response_model=ApiResponseDTO
-)
-async def get_analysis_result(
-    input_id: int,
-    user_claims: UserClaimDTO = Depends(get_current_user),
-    analysis_service: AnalysisService = Depends(get_analysis_service)
-):
-    result = await analysis_service.get_result(user_claims.user_id, input_id)
-
-    return ApiResponseDTO(success=True, message="분석 결과 조회 성공", data=result)
+# 내 분석 조건 목록 (저장 여부와 상관없이 입력한 것 전부, 최근 10개)
 @router.get(
     "/me",
     summary="내 분석 조건 목록",
@@ -188,6 +176,53 @@ async def list_my_analyses(
         message="내 분석 목록 조회 성공",
         data=analyses
     )
+
+
+# 분석 결과 저장하기 (결과 화면 버튼) -> 마이페이지 저장 목록에 올라감
+@router.post(
+    "/{input_id}/save",
+    summary="분석 결과 저장하기",
+    response_model=ApiResponseDTO
+)
+async def save_analysis(
+    input_id: int,
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    data = await analysis_service.save_analysis(user_claims.user_id, input_id)
+
+    return ApiResponseDTO(success=True, message="분석 결과 저장 성공", data=data)
+
+
+# 저장한 분석 목록 (마이페이지)
+@router.get(
+    "/saved",
+    summary="저장한 분석 목록",
+    response_model=ApiResponseDTO
+)
+async def list_saved_analyses(
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    data = await analysis_service.list_saved_analyses(user_claims.user_id)
+
+    return ApiResponseDTO(success=True, message="저장한 분석 목록 조회 성공", data=data)
+
+
+# 저장한 분석 선택 삭제 (마이페이지). 저장 목록에서만 빠지고 분석 기록은 남는다.
+@router.delete(
+    "/saved",
+    summary="저장한 분석 선택 삭제",
+    response_model=ApiResponseDTO
+)
+async def delete_saved_analyses(
+    body: SavedAnalysisDeleteDTO,
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    data = await analysis_service.delete_saved_analyses(user_claims.user_id, body.input_ids)
+
+    return ApiResponseDTO(success=True, message="삭제 성공", data=data)
 
 
 # 분석 조건 저장 (분석 시작하기)
