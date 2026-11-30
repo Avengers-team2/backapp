@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, status
 from app.infrastructure.external.franchise_api import BrandApiError, load_brands
 from app.repository.analysis_input_repository import AnalysisInputRepository, get_analysis_input_repository
 from app.schema.support_schema import MyAnalysisOptionDTO
+from app.schema.analysis_schema import SavedAnalysisDTO, SaveStatusDTO, SavedAnalysisDeleteResultDTO
 from app.schema.analysis_input_schema import (
     AnalysisInputCreateDTO,
     AreaLocateResponseDTO,
@@ -43,6 +44,7 @@ class AnalysisService:
     def __init__(self, input_repo: AnalysisInputRepository):
         self.input_repo = input_repo
 
+    # [분석 시작하기] 입력값(보증금·상권 코드)을 확인하고 분석 조건을 저장한다
     async def create_input(self, user_id: int, dto: AnalysisInputCreateDTO) -> int:
         if dto.deposit_min > dto.deposit_max:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "보증금 최소값이 최대값보다 큽니다.")
@@ -53,6 +55,7 @@ class AnalysisService:
         values["user_id"] = user_id
         return await self.input_repo.create_input(values)
 
+    # [분석 실행] 저장한 조건으로 모델을 돌려 점수·예측을 만들고 결과를 저장한다
     async def run_analysis(self, user_id: int, input_id: int) -> dict:
         """저장된 분석 조건으로 예측/점수를 계산해 analysis 테이블에 저장하고 결과를 돌려준다 (같은 조건이면 저장된 결과 재사용)"""
         inp = await self._get_own_input(user_id, input_id)
@@ -128,6 +131,7 @@ class AnalysisService:
         analysis = await self.input_repo.create_analysis(values)
         return to_result(analysis)
 
+    # [지도 점포·경쟁 현황 카드] 상권 안 같은 업종 점포를 일반/프랜차이즈로 나눠 보여준다
     async def get_area_stores(self, trdar_code: str, industry_code: str | None, large: str | None,
                               mid: str | None, small: str | None, brand: str | None) -> dict:
         """상권 안 현재 점포: 선택 업종과 같은 점포(일반/프랜차이즈 분리) + 경쟁 현황 카드용 요약"""
@@ -175,6 +179,7 @@ class AnalysisService:
             "notice": "프랜차이즈 여부는 상호명과 공정위 브랜드 목록을 비교한 추정입니다. 점포 수 기준이 모델 데이터와 달라 차이가 있을 수 있습니다.",
         }
 
+    # [결과 화면 추가 정보] 업종 순위·매출 추세·다른 업종 추천·상권 비교를 가져온다
     async def get_insights(self, user_id: int, input_id: int) -> dict:
         """결과 화면 추가 정보: 업종 순위, 매출 추세·예측, 다른 업종 추천, 상권 비교, 프랜차이즈 비중"""
         inp = await self._get_own_input(user_id, input_id)
@@ -186,6 +191,7 @@ class AnalysisService:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "예측 모델 파일(app/data/analysis)을 불러오지 못했습니다.")
         return data
 
+    # [분석 입력 화면 업종 선택] 이 상권에서 업종별로 분석이 가능한지 알려준다
     async def list_area_industries(self, trdar_code: str) -> list:
         """상권 기준 업종 목록과 분석 가능 여부 (analyzed / noRecord / unsupported)"""
         items = await asyncio.to_thread(list_industries, trdar_code)
@@ -197,6 +203,7 @@ class AnalysisService:
         front = front_industries_by_code()
         return [{**item, "frontIndustries": front.get(item["industryCode"], [])} for item in items]
 
+    # [분석 결과 화면] 저장돼 있는 분석 결과를 조회한다
     async def get_result(self, user_id: int, input_id: int) -> dict:
         inp = await self._get_own_input(user_id, input_id)
         saved = await self.input_repo.get_analysis_by_input(input_id)
@@ -204,27 +211,60 @@ class AnalysisService:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "아직 분석 결과가 없습니다.")
         return to_result(saved, inp)
 
+    # [공통 본인 확인] 본인의 분석 조건이 아니면 404
     async def _get_own_input(self, user_id: int, input_id: int):
         inp = await self.input_repo.get_input(input_id, user_id)
         if inp is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "분석 조건을 찾을 수 없습니다.")
         return inp
 
+    # [내 분석 목록] 본인이 분석 조건을 입력한 목록 (저장 여부와 상관없음)
     async def list_my_analyses(self, user_id: int) -> list[MyAnalysisOptionDTO]:
         inputs = await self.input_repo.list_inputs(user_id, MY_ANALYSIS_LIMIT)
         options = []
         for item in inputs:
-            area = find_trdar(item.input_trdar_cd)
-            place = area["name"] if area else item.input_trdar_cd
-            gu = area["gu"] if area else ""
-            parts = [gu, item.input_industry_small, item.input_use_purpose]
-            options.append(MyAnalysisOptionDTO(
-                input_id=item.input_id,
-                label=f"{place} · {item.input_industry_small}",
-                summary=" · ".join(p for p in parts if p),
-            ))
+            label, summary = input_title(item)
+            options.append(MyAnalysisOptionDTO(input_id=item.input_id, label=label, summary=summary))
         return options
 
+    # ── 저장한 상권분석 (결과 화면 "분석결과 저장하기" / 마이페이지 목록·삭제) ──
+    # [분석결과 저장하기 버튼] 본인의 분석 결과 1건을 저장 목록에 넣는다
+    async def save_analysis(self, user_id: int, input_id: int) -> SaveStatusDTO:
+        await self._get_own_input(user_id, input_id)
+        analysis = await self.input_repo.get_analysis_by_input(input_id)
+        if analysis is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "저장할 분석 결과가 없습니다.")
+        if not analysis.analysis_is_saved:  # 이미 저장돼 있으면 그대로 성공 처리
+            await self.input_repo.mark_saved(analysis)
+        return SaveStatusDTO(input_id=input_id, is_saved=True)
+
+    # [마이페이지 저장 목록] 저장한 분석을 화면에 보여줄 형태로 만든다
+    async def list_saved_analyses(self, user_id: int) -> list[SavedAnalysisDTO]:
+        items: dict[int, SavedAnalysisDTO] = {}
+        for analysis, inp in await self.input_repo.list_saved(user_id):
+            if inp.input_id in items:  # 같은 조건의 결과가 여러 개면 최근 것만
+                continue
+            label, summary = input_title(inp)
+            items[inp.input_id] = SavedAnalysisDTO(
+                input_id=inp.input_id,
+                analysis_id=analysis.analysis_id,
+                label=label,
+                summary=summary,
+                total_score=_num(analysis.analysis_total_score),
+                predicted_sales=analysis.analysis_predicted_sales,
+                predict_quarter=analysis.analysis_predict_quarter,
+                analyzed_at=analysis.analysis_created_at,
+            )
+        return list(items.values())
+
+    # [마이페이지 선택 삭제] 고른 분석들을 저장 목록에서 뺀다
+    async def delete_saved_analyses(self, user_id: int, input_ids: list[int]) -> SavedAnalysisDeleteResultDTO:
+        removed = await self.input_repo.unmark_saved(user_id, input_ids)
+        if not removed:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "삭제할 저장 분석이 없습니다.")
+        return SavedAnalysisDeleteResultDTO(deleted_input_ids=removed)
+
+    # [상권 검색 자동완성] 검색어에 맞는 상권 목록을 돌려준다
     async def search_areas(self, keyword: str) -> list[AreaSearchResponseDTO]:
         if not load_trdar_list():
             raise HTTPException(
@@ -244,6 +284,7 @@ class AnalysisService:
             ))
         return results
 
+    # [지도 폴리곤] 좌표가 속한 상권(없으면 가까운 상권)을 찾는다
     def locate_areas(self, lat: float, lng: float, nearby_m: int) -> AreaLocateResponseDTO:
         if not is_geo_data_loaded():
             raise HTTPException(
@@ -252,6 +293,7 @@ class AnalysisService:
             )
         return AreaLocateResponseDTO(**find_trdar_by_point(lat, lng, nearby_m))
 
+    # [지도 폴리곤] 상권 코드로 경계선을 가져온다
     def get_area_polygon(self, trdar_code: str) -> AreaPolygonResponseDTO:
         if not is_geo_data_loaded():
             raise HTTPException(
@@ -263,6 +305,7 @@ class AnalysisService:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "존재하지 않는 상권 코드입니다.")
         return AreaPolygonResponseDTO(**area)
 
+    # [프랜차이즈 브랜드 검색] 검색어에 맞는 가맹 브랜드를 돌려준다
     async def search_brands(self, keyword: str) -> list[BrandSearchResponseDTO]:
         try:
             brands = await load_brands()
@@ -279,10 +322,22 @@ class AnalysisService:
         return [BrandSearchResponseDTO(**b) for b in (starts + contains)[:SEARCH_LIMIT]]
 
 
+# [공통 변환] DB 숫자(Decimal)를 float 로 바꾼다
 def _num(v):
     return None if v is None else float(v)
 
 
+# [목록 표시] 분석 조건으로 목록의 제목과 요약을 만든다
+def input_title(inp) -> tuple[str, str]:
+    """분석 조건 -> 목록에 보여줄 (제목, 요약)"""
+    area = find_trdar(inp.input_trdar_cd)
+    place = area["name"] if area else inp.input_trdar_cd
+    gu = area["gu"] if area else ""
+    parts = [gu, inp.input_industry_small, inp.input_use_purpose]
+    return f"{place} · {inp.input_industry_small}", " · ".join(p for p in parts if p)
+
+
+# [결과 응답 변환] DB 의 분석 결과를 화면에 보낼 형태로 바꾼다
 def to_result(a, inp=None) -> dict:
     """analysis 행 -> 응답 (프론트 Analysis 타입과 같은 snake_case)"""
     detail = dict(a.analysis_result_detail or {})
@@ -311,6 +366,7 @@ def to_result(a, inp=None) -> dict:
     }
 
 
+# [입력 변환] 화면의 운영 시간 선택을 시작·종료 시각으로 바꾼다
 def to_operating_hours(slots: list[str]) -> tuple[time | None, time | None]:
     picked = [s for s in OPERATING_SLOTS if s in slots]
     if not picked:
@@ -320,6 +376,7 @@ def to_operating_hours(slots: list[str]) -> tuple[time | None, time | None]:
     return time(start), time(end)
 
 
+# [입력 변환] 화면에서 받은 값을 DB 저장 형태로 바꾼다
 def to_input_values(dto: AnalysisInputCreateDTO) -> dict:
     opening, closing = to_operating_hours(dto.operating_times)
     is_franchise = FRANCHISE_MAP.get(dto.is_franchise or "")
@@ -344,6 +401,7 @@ def to_input_values(dto: AnalysisInputCreateDTO) -> dict:
     }
 
 
+# [의존성 주입] API 에서 쓸 AnalysisService 를 만든다
 def get_analysis_service(
         input_repository: AnalysisInputRepository = Depends(get_analysis_input_repository)
     ):
