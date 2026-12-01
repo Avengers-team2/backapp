@@ -6,6 +6,8 @@ from app.schema.common_schema import ApiResponseDTO
 from app.schema.s3_schema import ImageUploadResponseDTO, FileUploadResponseDTO
 from app.schema.user_schema import UserClaimDTO
 from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.admin_dependency import require_admin
+from app.schema.admin_schema import AdminClaimDTO
 
 router = APIRouter()
 
@@ -87,7 +89,7 @@ async def upload_file(
 )
 async def get_download_url(
     key: str,
-    user_claims: UserClaimDTO = Depends(get_current_user),
+    admin: AdminClaimDTO = Depends(require_admin),  # 아무 key나 받을 수 있어서 관리자만 (회원 파일은 각 기능 API에서 본인 확인 후 발급)
     s3_service: S3Service = Depends(get_s3_service)
 ):
     url = await s3_service.get_download_url(key)
@@ -106,7 +108,7 @@ async def get_download_url(
 )
 async def delete_file(
     key: str,
-    user_claims: UserClaimDTO = Depends(get_current_user),
+    admin: AdminClaimDTO = Depends(require_admin),  # 남의 파일도 지울 수 있어서 관리자만
     s3_service: S3Service = Depends(get_s3_service)
 ):
     await s3_service.delete_file(key)
