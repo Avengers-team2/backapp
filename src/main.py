@@ -23,7 +23,9 @@ from app.api import (
     support_api,
     auth_api,
     s3_api,
-    admin_auth_api
+    admin_auth_api,
+    admin_notice_api,
+    notice_api
 )
 
 @asynccontextmanager
@@ -77,3 +79,5 @@ app.include_router(support_api.router, prefix="/support", tags=["support"])
 app.include_router(ai_api.router, prefix="/ai", tags=["ai"])
 app.include_router(s3_api.router, prefix="/upload", tags=["upload"])
 app.include_router(admin_auth_api.router, prefix="/admin", tags=["admin"])
+app.include_router(admin_notice_api.router, prefix="/admin/notices", tags=["admin"])
+app.include_router(notice_api.router, prefix="/notices", tags=["notices"])
