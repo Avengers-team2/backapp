@@ -3,6 +3,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
 from app.schema.common_schema import ApiResponseDTO
 from app.schema.user_schema import UserClaimDTO
 from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.subscription_dependency import require_subscription
 from app.service.report_export_service import ReportExportService, get_report_export_service
 from app.service.report_job_service import ReportJobService, get_report_job_service, run_report_review
 
@@ -61,7 +62,7 @@ async def get_my_report_jobs(
 async def start_report_job(
     report_job_id: int,
     background_tasks: BackgroundTasks,
-    user_claims: UserClaimDTO = Depends(get_current_user),
+    user_claims: UserClaimDTO = Depends(require_subscription),
     report_job_service: ReportJobService = Depends(get_report_job_service)
 ):
     job = await report_job_service.start(user_claims.user_id, report_job_id)
@@ -123,7 +124,7 @@ async def delete_report_job(
 async def retry_report_job(
     report_job_id: int,
     background_tasks: BackgroundTasks,
-    user_claims: UserClaimDTO = Depends(get_current_user),
+    user_claims: UserClaimDTO = Depends(require_subscription),
     report_job_service: ReportJobService = Depends(get_report_job_service)
 ):
     job = await report_job_service.retry(user_claims.user_id, report_job_id)
@@ -144,7 +145,7 @@ async def retry_report_job(
 )
 async def get_report_export_url(
     report_job_id: int,
-    user_claims: UserClaimDTO = Depends(get_current_user),
+    user_claims: UserClaimDTO = Depends(require_subscription),
     report_export_service: ReportExportService = Depends(get_report_export_service)
 ):
     download = await report_export_service.get_download_url(user_claims.user_id, report_job_id)

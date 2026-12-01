@@ -33,6 +33,10 @@ dependencies:
         - fastapi==0.136.1
         - uvicorn==0.30.1
         - httpx
+        - shapely  # 상권 폴리곤 조회 (app/util/trdar_geo_util.py)
+        - xgboost  # 매출/폐업 예측 모델 (app/util/trdar_predict_util.py)
+        - pandas   # 예측용 피처 CSV 처리
+        - scikit-learn  # xgboost 의 XGBRegressor/XGBClassifier 가 필요로 함
         - pyjwt
         - pillow
         - python-multipart
@@ -48,3 +52,4 @@ dependencies:
         - langchain-community
         - pypdf
         - docx2txt
+        - reportlab  # 기획서 PDF 생성 (app/util/report_pdf_util.py)
