@@ -24,7 +24,8 @@ FINANCE_PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm_prompt" / "s
 # MODEL_VERSION = "model-exp2"   # 상아 RoBERTa
 # MODEL_VERSION = "model-tfidf"   # 희수 TF-IDF
 # MODEL_VERSION = "model-ensemble"   # RoBERTa + TF-IDF 평균 (점수 = 문단 개수)
-MODEL_VERSION = "model-ensemble-spec"   # RoBERTa + TF-IDF 평균, 점수 = 구체적 문단 기준
+# MODEL_VERSION = "model-ensemble-spec"   # RoBERTa + TF-IDF 평균, 점수 = 구체적 문단 기준
+MODEL_VERSION = "model-roberta-exp4-spec"   # RoBERTa exp4 단독, 점수 = 구체적 문단 기준
 
 ITEM_NAMES = {
     "item_differentiation": "사업 아이템 및 차별성",
