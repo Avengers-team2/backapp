@@ -43,11 +43,20 @@ class PostReportResponseDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+# 신고된 글 요약 (관리자 신고 목록에서 글 제목 표시용)
+class PostReportPostSummaryDTO(BaseModel):
+    post_id: int
+    post_title: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+
 # 신고 목록 한 줄 (관리자)
 class PostReportAdminResponseDTO(PostReportResponseDTO):
     post_report_detail: str | None = None
     post_report_processed_at: datetime | None = None
-    user: UserSummaryDTO
+    user: UserSummaryDTO                         # 신고한 회원
+    post: PostReportPostSummaryDTO               # 신고된 글
     processed_admin: AdminSummaryDTO | None = None
 
     model_config = ConfigDict(from_attributes=True)
