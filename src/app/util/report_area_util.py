@@ -162,6 +162,11 @@ class AreaJudgment:
     decision: str                    # "막기" | "안내" | "통과"
     mismatch: dict | None = None     # 막기일 때만 (409 data, snake_case)
     notices: list[str] = field(default_factory=list)   # 진행하면서 알릴 문구
+    # 아래는 상권 비교(필수 조건 행)용으로 덧붙인 값
+    plan_region: str = ""            # 기획서에서 찾은 지역 (못 찾으면 빈 문자열)
+    plan_industry: str = ""          # 기획서에서 찾은 업종 (못 찾으면 빈 문자열)
+    region_mismatch: bool = False
+    industry_mismatch: bool = False
 
 
 # 기획서와 연결한 상권 분석을 비교한다.
@@ -242,4 +247,10 @@ def judge_area(
         plan_region or UNKNOWN, plan_industry, analysis_region, analysis_industry, analysis_class,
         decision, force, "; ".join(reasons) or "동·업종 모두 일치",
     )
-    return AreaJudgment(decision, mismatch, notices)
+    return AreaJudgment(
+        decision, mismatch, notices,
+        plan_region=plan_region or "",
+        plan_industry="" if plan_industry == UNKNOWN else plan_industry,
+        region_mismatch=region_mismatch,
+        industry_mismatch=industry_mismatch,
+    )
