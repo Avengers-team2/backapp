@@ -21,7 +21,7 @@ from app.schema.report_export_schema import (
 )
 from app.schema.report_ai_schema import ReportAiResult
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
-from app.service.report_job_service import _region_label
+from app.service.report_job_service import IMAGE_FILE_TYPES, _region_label
 from app.util.report_area_indicator_util import build_key_indicators
 from app.util.report_pdf_util import ITEM_LABELS
 from app.util.trdar_util import find_trdar
@@ -114,13 +114,19 @@ class ReportExportService:
         except Exception:
             pass
 
-        # 원본 미리보기 주소: PDF만 브라우저에서 바로 볼 수 있음 (DOCX는 None)
+        # 원본 미리보기 주소: PDF·이미지(PNG/JPG)만 브라우저에서 바로 볼 수 있음 (DOCX는 None)
         original_url = None
-        if job.report_job_file_type == "pdf":
+        file_type = job.report_job_file_type
+        if file_type == "pdf" or file_type in IMAGE_FILE_TYPES:
+            params = {"Bucket": AWS_S3_BUCKET, "Key": job.report_job_file_path}   # PDF는 기존과 같음
+            if file_type in IMAGE_FILE_TYPES:
+                # 이미지는 저장된 Content-Type 에 기대지 않고, 열 때 image/png|jpeg + inline 으로 고정
+                params["ResponseContentType"] = "image/png" if file_type == "png" else "image/jpeg"
+                params["ResponseContentDisposition"] = "inline"
             try:
                 original_url = await self.s3_service.s3_client.generate_presigned_url(
                     "get_object",
-                    Params={"Bucket": AWS_S3_BUCKET, "Key": job.report_job_file_path},
+                    Params=params,
                     ExpiresIn=DOWNLOAD_URL_EXPIRES_IN,
                 )
             except Exception:
