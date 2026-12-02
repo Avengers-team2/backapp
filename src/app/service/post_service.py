@@ -21,6 +21,7 @@ class PostService:
         self.image_service = image_service
 
     async def create_post(self, user_id: int, post: PostCreateDTO) -> int:
+        _check_writable_category(post.post_category)
         new_post_id = await self.post_repo.create_post(user_id, post)
         await self.image_service.save_images(new_post_id, post.post_image_urls)
         return new_post_id
@@ -110,6 +111,7 @@ class PostService:
 
 
     async def update_post(self, post_id: int, user_id: int, update_dto: PostUpdateDTO) -> int:
+        _check_writable_category(update_dto.post_category)
         await _get_owned_post(self.post_repo, post_id, user_id, "본인 글만 수정할 수 있습니다")
 
         update_data = update_dto.model_dump(exclude={"post_image_urls"})   # 사진은 post_image 테이블에 따로 저장
@@ -221,6 +223,15 @@ def get_post_service(
 # ===== 공통 함수 =====
 
 # 게시글이 없거나 삭제된 경우의 404 에러 생성
+# 회원은 공지 분류로 글을 쓸 수 없음 (공지는 관리자 페이지의 notices로 작성)
+def _check_writable_category(category: PostCategoryEnum) -> None:
+    if category == PostCategoryEnum.NOTICE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="공지는 관리자만 작성할 수 있습니다."
+        )
+
+
 def _post_not_found_error() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,

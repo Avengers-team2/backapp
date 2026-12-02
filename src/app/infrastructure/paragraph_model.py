@@ -6,7 +6,8 @@ import numpy as np
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-# 두 모델(상아 RoBERTa + 희수 TF-IDF) 확률을 평균 내는 앙상블
+# 문단 분류: 상아 RoBERTa exp4 단독 사용 (.env PARAGRAPH_MODEL_DIR = exp4 모델 폴더)
+# 아래 TF-IDF 함수는 지금 호출하지 않음 (앙상블로 되돌릴 때 사용)
 
 
 # ─────────────────────────────────────────
@@ -79,21 +80,14 @@ def _tfidf_probs(paragraphs: list[str]) -> tuple[list[str], np.ndarray]:
 
 
 # ─────────────────────────────────────────
-# 앙상블: 라벨 이름 기준으로 맞춰서 평균
+# 예측: RoBERTa exp4 단독
 # ─────────────────────────────────────────
 def predict_paragraphs(paragraphs: list[str]) -> list[tuple[str, float]]:
-    r_labels, r_probs = _roberta_probs(paragraphs)
-    t_labels, t_probs = _tfidf_probs(paragraphs)
-
-    # TF-IDF 열 순서를 RoBERTa 라벨 순서로 다시 배열 (인덱스 그대로 더하면 다른 라벨끼리 더해짐)
-    order = [t_labels.index(label) for label in r_labels]
-    t_probs = t_probs[:, order]
-
-    probs = (r_probs + t_probs) / 2
+    labels, probs = _roberta_probs(paragraphs)
     best_ids = probs.argmax(axis=1)
 
     results = []
     for row, i in zip(probs, best_ids):
-        results.append((r_labels[i], round(float(row[i]), 4)))
+        results.append((labels[i], round(float(row[i]), 4)))
 
     return results

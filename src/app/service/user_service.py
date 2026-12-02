@@ -2,7 +2,7 @@ import math
 from datetime import datetime, timezone
 from fastapi import Depends, HTTPException
 
-from app.repository.user_repository import UserRepository, get_user_repository
+from app.repository.user_repository import UserRepository, get_user_repository, WITHDRAWN_STATUS
 from app.model.user_model import User
 from app.enum.user_enum import UserProvider
 from app.schema.user_schema import (
@@ -71,10 +71,11 @@ class UserService:
                 detail="이미 가입된 소셜 계정입니다."
             )
 
-        # 암호화된 비밀번호로 교체
+        # 암호화된 비밀번호로 교체 + 회원 상태는 서버가 정함 (요청으로 바꿀 수 없게)
         new_user = UserCreateDTO(
-            **user.model_dump(exclude={"user_password"}),
-            user_password=encrypted_password
+            **user.model_dump(exclude={"user_password", "user_status"}),
+            user_password=encrypted_password,
+            user_status="ACTIVE"
         )
 
         return await self.repo.create_user(new_user)
@@ -83,7 +84,8 @@ class UserService:
     async def get_user_by_id(self, user_id: int) -> UserResponseDTO:
         found_user = await self.repo.find_user_by_id(user_id)
 
-        if not found_user:
+        # 탈퇴한 회원은 없는 회원처럼 처리
+        if not found_user or found_user.user_status == WITHDRAWN_STATUS:
             raise HTTPException(
                 status_code=404,
                 detail="회원이 존재하지 않습니다."
@@ -131,8 +133,8 @@ class UserService:
 
     # 회원 정보 수정
     async def update_user(self, user_id: int, user: UserUpdateDTO) -> UserResponseDTO:
-        exists_user = await self.repo.exists_user_by_id(user_id)
-        if not exists_user:
+        found_user = await self.repo.find_user_by_id(user_id)
+        if not found_user or found_user.user_status == WITHDRAWN_STATUS:
             raise HTTPException(
                 status_code=404,
                 detail="회원을 찾을 수 없습니다."
@@ -153,9 +155,9 @@ class UserService:
         # 비밀번호 제거된 응답
         return UserResponseDTO.model_validate(updated_user)
 
-    # 회원 탈퇴
+    # 회원 탈퇴 (행을 지우지 않고 탈퇴 처리 + 개인정보 삭제)
     async def withdraw(self, user_id: int) -> None:
-        is_deleted = await self.repo.delete_user(user_id)
+        is_deleted = await self.repo.withdraw_user(user_id)
 
         if not is_deleted:
             raise HTTPException(
