@@ -106,3 +106,11 @@ def front_industries_by_code() -> dict[str, list[dict]]:
     for (large, mid, small), code in _MAP.items():
         out.setdefault(code, []).append({"large": large, "mid": mid, "small": small})
     return out
+
+
+def label_by_code(code: str) -> str | None:
+    """모델 업종 코드 -> 표시 이름 (예: '외식업 > 한식 > 분식'). 없으면 None. 목록 화면·저장 목록 제목에 쓴다."""
+    for (large, mid, small), c in _MAP.items():
+        if c == code:
+            return " > ".join(p for p in (large, mid, small) if p)
+    return None

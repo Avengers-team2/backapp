@@ -3,12 +3,11 @@
 데이터
 - 최신 분기 화면용 파일: screen_latest.csv (상권 × 업종 한 줄, 최신 분기 전체 열)
 - 최근 5분기 추세 파일: screen_trend.csv (상권 × 업종 × 분기, 핵심 숫자만)
-- 모델 입력 통계: find_stats (ML팀 요약 파일)
 
 규칙 (사용자 결정 없이 제가 정한 기본값. 바꾸고 싶으면 말해 주세요)
 - 구 평균: 행정동 코드 앞 5자리를 자치구로 본다.
 - 비슷한 상권 대신 '같은 구에서 점수가 높은 다른 업종'을 추천한다 (항목 점수는 analysis_scoring 과 같은 규칙).
-- 예상 분기 추세(forecast)는 모델이 다음 분기 한 점만 주므로 지금은 빈 값으로 둔다.
+- 예상 분기 추세와 추천 업종 점수는 모델 방식으로 다시 정하기 전까지 제외했다.
 """
 from functools import lru_cache
 from pathlib import Path
@@ -16,7 +15,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from app.infrastructure.analysis_model import AGE_POP_KEY
 
 WEEKDAY_KO = {"월": "월요일", "화": "화요일", "수": "수요일", "목": "목요일", "금": "금요일", "토": "토요일", "일": "일요일"}
 HOUR_LABELS = ["00~06", "06~11", "11~14", "14~17", "17~21", "21~24"]
@@ -207,36 +205,6 @@ def latest_row(trdar_cd: str, industry_cd: str):
     return None if hit.empty else hit.iloc[0]
 
 
-def age_sales_sum(trdar_cd: str, industry_cd: str, ages: list[str]) -> float | None:
-    """고른 연령들의 현재 분기 매출 합 (예측 매출과 같은 기준). 매출이 없으면 None"""
-    row = latest_row(trdar_cd, industry_cd)
-    if row is None:
-        return None
-    total = sum(float(row[f"연령대_{AGE_POP_KEY[a]}_매출_금액"]) for a in ages)
-    return total if total > 0 else None
-
-
-def detail_extras(trdar_cd: str, industry_cd: str, predicted_sales: float | None, ages: list[str]) -> dict:
-    """결과 화면용 추가 값 (현재 매출, 변화율, 요일·시간대 매출, 손님 구성, 개업·폐업 추이).
-    값이 없으면 None 으로 둔다 (0 으로 채우지 않는다)."""
-    row = latest_row(trdar_cd, industry_cd)
-    if row is None:
-        return {}
-    age_now = age_sales_sum(trdar_cd, industry_cd, ages)
-    change = (predicted_sales / age_now - 1) if (predicted_sales is not None and age_now) else None
-    return {
-        "current_sales": float(row["당월_매출_금액"]),  # 상권 전체 기준
-        "current_sales_age": age_now,  # 선택 연령 기준 (예측 매출과 같은 기준)
-        "prediction_basis": "선택한 연령 기준",
-        "sales_change_rate": change,  # 선택 연령 예측 vs 같은 연령의 현재 매출
-        "sales_by_weekday": {k: float(row[f"{d}_매출_금액"]) for k, d in WEEKDAY_KO.items()},
-        "sales_by_hour": {h: float(row[f"시간대_{h}_매출_금액"]) for h in HOUR_LABELS},
-        "customer_by_age": {k: float(row[f"연령대_{k}_매출_건수"]) for k in AGE_POP_KEY.values()},
-        "customer_by_gender": {"여": float(row["여성_매출_건수"]), "남": float(row["남성_매출_건수"])},
-        "open_close_trend": open_close_trend(trdar_cd, industry_cd),
-    }
-
-
 def open_close_trend(trdar_cd: str, industry_cd: str) -> list[dict] | None:
     """최근 4분기 개업·폐업 점포 수"""
     t = trend()
@@ -263,3 +231,103 @@ def industry_name(industry_cd: str) -> str | None:
     rows = latest()
     hit = rows[rows[KEY_INDUSTRY] == industry_cd]
     return None if hit.empty else str(hit["서비스_업종_코드_명"].iloc[0])
+
+
+WEEKDAYS = ("월", "화", "수", "목", "금", "토", "일")
+SALES_HOUR = {"00~06": "시간대_00~06_매출_금액", "06~11": "시간대_06~11_매출_금액", "11~14": "시간대_11~14_매출_금액",
+              "14~17": "시간대_14~17_매출_금액", "17~21": "시간대_17~21_매출_금액", "21~24": "시간대_21~24_매출_금액"}
+SALES_AGE = {"10": "연령대_10_매출_금액", "20": "연령대_20_매출_금액", "30": "연령대_30_매출_금액",
+             "40": "연령대_40_매출_금액", "50": "연령대_50_매출_금액", "60_이상": "연령대_60_이상_매출_금액"}
+TRAFFIC_AGE = {"10": "연령대_10_유동인구_수", "20": "연령대_20_유동인구_수", "30": "연령대_30_유동인구_수",
+               "40": "연령대_40_유동인구_수", "50": "연령대_50_유동인구_수", "60_이상": "연령대_60_이상_유동인구_수"}
+TRAFFIC_HOUR = {"00~06": "시간대_00_06_유동인구_수", "06~11": "시간대_06_11_유동인구_수", "11~14": "시간대_11_14_유동인구_수",
+                "14~17": "시간대_14_17_유동인구_수", "17~21": "시간대_17_21_유동인구_수", "21~24": "시간대_21_24_유동인구_수"}
+
+
+def _num(v):
+    if v is None or v != v:
+        return None
+    return float(v)
+
+
+def result_detail(trdar_cd: str, industry_cd: str) -> dict | None:
+    detail = _result_detail(trdar_cd, industry_cd)
+    if detail is not None:
+        detail["risks"], detail["improvements"] = _advice(detail)
+    return detail
+
+
+def _result_detail(trdar_cd: str, industry_cd: str) -> dict | None:
+    """분석 결과 화면 그래프용 값 (최신 분기, 같은 상권·같은 업종). 모델 예측이 아니라 실데이터다.
+    데이터가 없으면 None."""
+    rows = latest()
+    hit = rows[(rows[KEY_TRDAR] == trdar_cd) & (rows[KEY_INDUSTRY] == industry_cd)]
+    if hit.empty:
+        return None
+    r = hit.iloc[0]
+
+    t = trend()
+    tr = t[(t[KEY_TRDAR] == trdar_cd) & (t[KEY_INDUSTRY] == industry_cd)].sort_values(KEY_QUARTER).tail(4)
+    open_close = [{"quarter": q, "open": _num(o), "close": _num(c)}
+                  for q, o, c in zip(tr[KEY_QUARTER], tr["개업_점포_수"], tr["폐업_점포_수"])]
+
+    return {
+        "store_count": _num(r["점포_수"]),
+        "similar_store_count": _num(r["유사_업종_점포_수"]),
+        "sales_by_weekday": {d: _num(r[f"{d}요일_매출_금액"]) for d in WEEKDAYS},
+        "sales_by_hour": {k: _num(r[c]) for k, c in SALES_HOUR.items()},
+        "customer_by_age": {k: _num(r[c]) for k, c in SALES_AGE.items()},
+        "customer_by_gender": {"여": _num(r["여성_매출_금액"]), "남": _num(r["남성_매출_금액"])},
+        "foot_traffic": {
+            "age": {k: _num(r[c]) for k, c in TRAFFIC_AGE.items()},
+            "hour": {k: _num(r[c]) for k, c in TRAFFIC_HOUR.items()},
+            "weekday": {d: _num(r[f"{d}요일_유동인구_수"]) for d in WEEKDAYS},
+        },
+        "open_close_trend": open_close,
+    }
+
+
+def _share_top(d: dict) -> tuple[str, float] | None:
+    vals = {k: v for k, v in d.items() if v}
+    total = sum(vals.values())
+    if not vals or total <= 0:
+        return None
+    top = max(vals, key=vals.get)
+    return top, vals[top] / total
+
+
+def _advice(detail: dict) -> tuple[list[str], list[str]]:
+    """위험 요인·개선 방향 문장 (규칙은 아래 기준 숫자로 정한다)"""
+    risks, improvements = [], []
+
+    # 위험 1: 최근 분기 폐업 점포가 개업 점포보다 많으면
+    trend = detail.get("open_close_trend") or []
+    if trend and trend[-1]["open"] is not None and trend[-1]["close"] is not None:
+        last = trend[-1]
+        if last["close"] > last["open"]:
+            risks.append(f"최근 분기({last['quarter']}) 폐업 점포 {int(last['close'])}개가 개업 점포 {int(last['open'])}개보다 많습니다.")
+
+    # 위험 2: 같은 업종 점포가 50개 이상이면 경쟁이 많다고 본다 (기준 숫자)
+    stores = detail.get("store_count") or 0
+    if stores >= 50:
+        risks.append(f"같은 업종 점포가 {int(stores)}개로 경쟁이 많은 상권입니다.")
+
+    # 개선 1: 매출이 가장 큰 시간대에 집중하기
+    hour = _share_top(detail.get("sales_by_hour") or {})
+    if hour:
+        improvements.append(f"매출이 가장 많은 시간대는 {hour[0]}시 (전체의 {hour[1] * 100:.0f}%)입니다. 운영 시간을 이 시간에 맞추는 것을 검토하세요.")
+
+    # 개선 2: 손님이 가장 많은 연령대에 맞추기
+    age = _share_top(detail.get("customer_by_age") or {})
+    if age:
+        improvements.append(f"매출이 가장 큰 손님은 {age[0].replace('_이상', ' 이상')}대 (전체의 {age[1] * 100:.0f}%)입니다. 메뉴와 홍보를 이 연령에 맞추세요.")
+
+    # 개선 3: 주말 매출 비중이 20% 미만이면 주말 운영을 검토 (기준 숫자)
+    wd = detail.get("sales_by_weekday") or {}
+    total = sum(v for v in wd.values() if v)
+    if total > 0:
+        weekend = ((wd.get("토") or 0) + (wd.get("일") or 0)) / total
+        if weekend < 0.2:
+            improvements.append(f"주말 매출 비중이 {weekend * 100:.0f}%로 낮습니다. 주말 운영이나 프로모션을 검토해 볼 만합니다.")
+
+    return risks, improvements

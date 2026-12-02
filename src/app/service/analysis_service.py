@@ -1,8 +1,20 @@
 import asyncio
-from datetime import time
 
 from fastapi import Depends, HTTPException, status
 
+from app.forecast import industry_group
+from app.forecast.config import MODEL_VERSION
+from app.forecast.repository import PredictionRepository, get_prediction_repository
+from app.forecast.service import (
+    ALL_DAYS,
+    ALL_SLOTS,
+    ANY,
+    ForecastInput,
+    InvalidCondition,
+    build_condition,
+    previous_quarter_code,
+    run_forecast,
+)
 from app.infrastructure.external.franchise_api import BrandApiError, load_brands
 from app.repository.analysis_input_repository import AnalysisInputRepository, get_analysis_input_repository
 from app.schema.support_schema import MyAnalysisOptionDTO
@@ -15,288 +27,111 @@ from app.schema.analysis_input_schema import (
     BrandSearchResponseDTO,
 )
 from app.infrastructure.external.store_api import StoreApiError
-from app.util.industry_map_util import front_industries_by_code, to_industry_code
-from app.util.store_industry_map import has_rule
-from app.infrastructure import analysis_serving
-from app.infrastructure.analysis_model import AGE_CODE, AGE_LABELS, MODEL_VERSION, predict_result
 from app.service import analysis_insights as insights
-from app.service.analysis_scoring import SCORING_VERSION, score_all
+from app.util.industry_map_util import front_industries_by_code, label_by_code, to_industry_code
+from app.util.store_industry_map import has_rule
 from app.util.trdar_store_util import classify_stores, get_area_stores
-from app.util.trdar_predict_util import get_model_store_count, industry_name, sales_area_codes
 from app.util.trdar_geo_util import find_trdar_by_point, get_trdar_center, get_trdar_polygon, is_geo_data_loaded
 from app.util.trdar_util import exists_trdar, find_trdar, load_trdar_list, normalize, search_trdar
 
-# 화면의 운영 시간 칩 → (시작 시, 끝 시)
-OPERATING_SLOTS: dict[str, tuple[int, int]] = {
-    "아침 07~11시": (7, 11),
-    "점심 11~15시": (11, 15),
-    "오후 15~22시": (15, 22),
-    "저녁 22~02시": (22, 2),
-    "새벽 02~07시": (2, 7),
-}
-
-FRANCHISE_MAP = {"예": True, "아니요": False}
+FRANCHISE_MAP = {"예": True, "아니오": False}
 
 SEARCH_LIMIT = 8
 MY_ANALYSIS_LIMIT = 10
-# 프론트 예산 입력은 만원 단위다. DB 와 모델의 금액은 원 단위이므로 저장할 때 1만을 곱한다
+# 프론트 예산 입력은 만원 단위다. DB 의 금액은 원 단위이므로 저장할 때 1만을 곱한다
 MANWON = 10_000
 
 
-class AnalysisService:
-    def __init__(self, input_repo: AnalysisInputRepository):
-        self.input_repo = input_repo
+def _load_context_or_none():
+    """점수용 추가 데이터. DB 를 못 읽으면 None (해당 항목만 점수 없이 사유를 보여준다)."""
+    from app.forecast.context import load_context
+    try:
+        return load_context()
+    except Exception:
+        return None
 
-    # [분석 시작하기] 입력값(보증금·상권 코드)을 확인하고 분석 조건을 저장한다
+
+def _load_model_or_none():
+    """모델 직접 계산에 필요한 모델 파일과 상권 특성. 실패하면 예측표 값을 쓴다."""
+    from app.forecast.context import load_model_features
+    from app.forecast.model import load_booster
+    try:
+        return load_booster(), load_model_features()
+    except Exception:
+        return None
+
+
+def _build_info_or_none(ctx, trdar_cd: int, industry_code: str):
+    """정보판과 참고 매출. 실패하면 둘 다 None (화면에서 정보판을 숨긴다)."""
+    from app.forecast.info_panel import build_info
+    try:
+        return build_info(ctx, trdar_cd, industry_code)
+    except Exception:
+        return None, None
+
+
+class AnalysisService:
+    def __init__(self, input_repo: AnalysisInputRepository, prediction_repo: PredictionRepository | None = None):
+        self.input_repo = input_repo
+        self.prediction_repo = prediction_repo or get_prediction_repository()
+
+    # [분석 시작하기] 입력값(상권 코드·업종 소분류·조건)을 확인하고 분석 조건을 저장한다
     async def create_input(self, user_id: int, dto: AnalysisInputCreateDTO) -> int:
         if not exists_trdar(dto.trdar_cd):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "존재하지 않는 상권 코드입니다.")
+        if industry_group.group_of(dto.industry_code) is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "지원하지 않는 업종 소분류 코드입니다.")
+        try:
+            build_condition(dto.operating_days, dto.operating_times, dto.target_gender, dto.target_ages)
+        except InvalidCondition as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
 
         values = to_input_values(dto)
         values["user_id"] = user_id
         return await self.input_repo.create_input(values)
 
-    # [분석 실행] 저장된 조건 + 상권 통계로 모델 예측과 항목별 점수를 만들고 결과를 저장한다
+    # [분석 실행] 저장된 조건으로 예측표 DB 를 조회해 예측 매출 합계와 주변 평균을 계산하고 결과를 저장한다
     async def run_analysis(self, user_id: int, input_id: int) -> dict:
         inp = await self._get_own_input(user_id, input_id)
         saved = await self.input_repo.get_analysis_by_input(input_id)
-        if saved and (saved.analysis_result_detail or {}).get("scoring_version") == SCORING_VERSION:
-            return to_result(saved, inp)
-
-        industry_cd = to_industry_code(inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small)
-        if industry_cd is None:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "아직 예측 모델이 지원하지 않는 업종입니다.")
-
-        base_q = await asyncio.to_thread(analysis_serving.base_quarter)
-        stats = await asyncio.to_thread(analysis_serving.find_stats, inp.input_trdar_cd, industry_cd)
-        if stats is None:
-            values = no_data_values(input_id, industry_cd, base_q)
-        else:
-            values = await asyncio.to_thread(self._build_result_values, inp, industry_cd, stats, base_q)
-
-        analysis = await self.input_repo.create_analysis(values)
-        return to_result(analysis, inp)
-
-    def _build_result_values(self, inp, industry_cd: str, stats: dict, base_q: str) -> dict:
-        """모델 예측 + 점수 계산 -> analysis 테이블 한 줄 값 (무거운 계산이라 스레드에서 실행)"""
-        target_ages = [a for a in (inp.input_target_ages or "").split(",") if a in AGE_CODE]
-        ages = target_ages or list(AGE_LABELS)  # 연령을 고르지 않았으면 전 연령 평균으로 예측
-        pred = predict_result({k: float(v) for k, v in stats.items()}, ages, top_n=0)
-        budget_manwon = inp.input_deposit_budget / 10_000 if inp.input_deposit_budget else None
-        scored = score_all(
-            trdar_cd=inp.input_trdar_cd,
-            industry_cd=industry_cd,
-            stats=stats,
-            predicted_sales=pred["predicted_sales"],
-            closure_probability=pred["closure_probability"],
-            target_ages=target_ages,
-            target_gender=inp.input_target_gender,
-            open_hour=inp.input_opening_time.hour if inp.input_opening_time else None,
-            close_hour=inp.input_closing_time.hour if inp.input_closing_time else None,
-            budget_manwon=budget_manwon,
-            ages=ages,
-        )
-        ind = scored["indicators"]
-        detail = {
-            "industry_code": industry_cd,
-            "estimate_type": "normal",
-            "scoring_version": SCORING_VERSION,
-            "model_version": MODEL_VERSION,
-            "reliability": None,
-            "data_not_latest": False,
-            "indicators": ind,
-            "risks": scored["risks"],
-            "improvements": scored["improvements"],
-            "closure_probability": pred["closure_probability"],
-            "store_count": scored["store_count"],
-            "similar_store_count": scored["similar_store_count"],
-            "rank_percent": scored["rank_percent"],
-            "rank_basis": "예상 매출 기준",  # 총점 순위가 아니라 예상 매출 순위라는 뜻
-            "foot_traffic": foot_traffic(stats),
-        }
-        detail.update(insights.detail_extras(inp.input_trdar_cd, industry_cd, pred["predicted_sales"], ages))
-        # 상권 전체 기준: 전 연령을 합산한 예측 vs 상권 전체 분기 매출
-        pred_total = predict_result({k: float(v) for k, v in stats.items()}, list(AGE_LABELS), top_n=0)["predicted_sales"]
-        cur_total = detail.get("current_sales")
-        detail["predicted_sales_total"] = int(round(pred_total))
-        detail["sales_change_rate_total"] = (pred_total / cur_total - 1) if cur_total else None
-        detail["prediction_basis_total"] = "상권 전체 기준"
-        return {
-            "input_id": inp.input_id,
-            "analysis_total_score": scored["total_score"],
-            "analysis_sales_score": _score(ind, "sales"),
-            "analysis_competition_score": _score(ind, "competition"),
-            "analysis_customer_score": _score(ind, "customer"),
-            "analysis_time_score": _score(ind, "time"),
-            "analysis_closure_score": _score(ind, "closure"),
-            "analysis_stability_score": _score(ind, "stability"),
-            "analysis_closure_grade": scored["closure_grade"],
-            "analysis_predicted_sales": int(round(pred["predicted_sales"])),  # DB 는 정수(BIGINT)
-            "analysis_predict_quarter": next_quarter(base_q),
-            "analysis_model_version": MODEL_VERSION,
-            "analysis_data_quarter": base_q,
-            "analysis_result_detail": detail,
-        }
-
-    # [추가 정보] 결과 화면 아래 영역: 상권 업종 순위, 매출 추세, 다른 업종 추천, 구·서울 비교, 프랜차이즈 비중
-    async def get_insights(self, user_id: int, input_id: int) -> dict:
-        inp = await self._get_own_input(user_id, input_id)
-        industry_cd = to_industry_code(inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small)
-        if industry_cd is None:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "아직 예측 모델이 지원하지 않는 업종입니다.")
-        return await asyncio.to_thread(self._build_insights, inp, industry_cd)
-
-    def _build_insights(self, inp, industry_cd: str) -> dict:
-        trdar = inp.input_trdar_cd
-        base_q = insights.latest_quarter()
-        areas = insights.area_industries(trdar, industry_cd)
-        trend = insights.sales_trend(trdar, industry_cd)
-        compare = insights.area_compare(trdar, industry_cd)
-        franchise = insights.franchise_share(trdar, industry_cd)
-
-        # 다른 업종 추천: 같은 상권의 다른 업종을 같은 점수 규칙으로 계산해 높은 순으로 5개
-        target_ages = [a for a in (inp.input_target_ages or "").split(",") if a in AGE_CODE]
-        ages = target_ages or list(AGE_LABELS)
-        budget_manwon = inp.input_deposit_budget / 10_000 if inp.input_deposit_budget else None
-        open_h = inp.input_opening_time.hour if inp.input_opening_time else None
-        close_h = inp.input_closing_time.hour if inp.input_closing_time else None
-
-        def score_of(ind: str):
-            stats = analysis_serving.find_stats(trdar, ind)
-            if stats is None:
-                return None
-            pred = predict_result({k: float(v) for k, v in stats.items()}, ages, top_n=0)
-            return score_all(
-                trdar_cd=trdar, industry_cd=ind, stats=stats,
-                predicted_sales=pred["predicted_sales"], closure_probability=pred["closure_probability"],
-                target_ages=target_ages, target_gender=inp.input_target_gender,
-                open_hour=open_h, close_hour=close_h, budget_manwon=budget_manwon, ages=ages,
-            )
-
-        mine = score_of(industry_cd)
-        scored = []
-        for ind in insights.other_industry_codes(trdar, industry_cd):
-            res = score_of(ind)
-            if res and res["total_score"] is not None:
-                scored.append((ind, res))
-        scored.sort(key=lambda x: x[1]["total_score"], reverse=True)
-        my_rank = None
-        if mine and mine["total_score"] is not None:
-            my_rank = 1 + sum(1 for _, r in scored if r["total_score"] > mine["total_score"])
-        items = [
-            {
-                "industry_code": ind,
-                "industry_name": insights.industry_name(ind),
-                "front_industry": None,
-                "total_score": r["total_score"],
-                "sales_score": _score(r["indicators"], "sales"),
-                "competition_score": _score(r["indicators"], "competition"),
-                "closure_score": _score(r["indicators"], "closure"),
-                "stability_score": _score(r["indicators"], "stability"),
-                "store_count": r["store_count"],
-                "sales_change_rate": None,
-            }
-            for ind, r in scored[:5]
-        ]
-
-        forecast = None
-        mine_stats = analysis_serving.find_stats(trdar, industry_cd)
-        if mine_stats is not None:
-            mp = predict_result({k: float(v) for k, v in mine_stats.items()}, ages, top_n=0)
-            age_now = insights.age_sales_sum(trdar, industry_cd, ages)
-            forecast = [{
-                "horizon": 1,
-                "quarter": next_quarter(base_q),
-                "predicted_sales": mp["predicted_sales"],
-                "change_rate": (mp["predicted_sales"] / age_now - 1) if age_now else None,
-                "closure_probability": mp["closure_probability"],
-                "is_selected": True,
-            }]
-
-        return {
-            "area_code": trdar,
-            "industry_code": industry_cd,
-            "industry_name": insights.industry_name(industry_cd),
-            "base_quarter": base_q,
-            "has_sales_data": areas is not None,
-            "area_industries": areas,
-            "sales_trend": trend,
-            "forecast": forecast,  # 다음 분기 1점 (모델이 다음 분기만 예측)
-            "recommended_industries": {
-                "basis": "같은 상권의 다른 업종을 같은 점수 규칙으로 계산한 순위",
-                "candidate_count": len(scored),
-                "my_industry_rank": my_rank,
-                "items": items,
-            },
-            "area_compare": compare,
-            "franchise": franchise,
-            "notice": "추가 정보는 최근 분기 데이터 기준입니다.",
-        }
-
-    # [지도 점포·경쟁 현황 카드] 상권 안 같은 업종 점포를 일반/프랜차이즈로 나눠 보여준다
-    async def get_area_stores(self, trdar_code: str, industry_code: str | None, large: str | None,
-                              mid: str | None, small: str | None, brand: str | None) -> dict:
-        """상권 안 현재 점포: 선택 업종과 같은 점포(일반/프랜차이즈 분리) + 경쟁 현황 카드용 요약"""
-        if industry_code is None and large and mid and small:
-            industry_code = to_industry_code(large, mid, small)
-        if industry_code is None or not has_rule(industry_code):
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "업종을 확인할 수 없습니다. industry_code 또는 업종 대·중·소분류를 보내 주세요.")
+        if saved and saved.analysis_model_version == MODEL_VERSION and saved.analysis_result_detail:
+            return dict(saved.analysis_result_detail)
 
         try:
-            area = await get_area_stores(trdar_code)
-            if area is None:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "존재하지 않는 상권 코드입니다.")
-            classified = await classify_stores(area["stores"], industry_code, brand)
-        except StoreApiError as e:
+            cond = build_condition(*_condition_args(inp))
+        except InvalidCondition as e:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
+        if industry_group.group_of(inp.input_industry_small) is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "지원하지 않는 업종 소분류 코드입니다.")
+
+        data = ForecastInput(trdar_cd=int(inp.input_trdar_cd), industry_code=inp.input_industry_small,
+                             budget_max=inp.input_deposit_budget, store_size=inp.input_store_size)
+        try:
+            quarter = await asyncio.to_thread(self.prediction_repo.quarter)
+            if quarter is None:
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "예측표에 분기 정보가 없습니다.")
+            ctx = await asyncio.to_thread(_load_context_or_none)
+            model = await asyncio.to_thread(_load_model_or_none)
+            result = await asyncio.to_thread(run_forecast, self.prediction_repo, data, cond, ctx, model)
+            info_panel, reference_sales = await asyncio.to_thread(_build_info_or_none, ctx, data.trdar_cd, data.industry_code)
+            result["info_panel"] = info_panel
+            result["reference_sales"] = reference_sales
+            result["analysis_result_detail"] = await asyncio.to_thread(
+                insights.result_detail, str(data.trdar_cd), data.industry_code)
+        except FileNotFoundError as e:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e))
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "점포 정보를 불러오지 못했습니다.")
 
-        independent, franchise = classified["same_industry_stores"], classified["franchise_stores"]
-        same_total = len(independent) + len(franchise)
-        first_floor = sum(1 for x in independent + franchise if x["floor"] == "1")
-        model = await asyncio.to_thread(get_model_store_count, trdar_code, industry_code)
-        name = await asyncio.to_thread(industry_name, industry_code)
-        return {
-            "area_code": trdar_code,
-            "industry_code": industry_code,
-            "industry_name": name,
-            "data_month": area["stdr_ym"],  # 상가정보 기준월 (YYYYMM)
-            "same_industry_stores": independent,  # 선택 업종 일반 점포 (지도 점 1종류)
-            "franchise_stores": franchise,  # 선택 업종 프랜차이즈 점포 (지도 점 다른 종류, is_my_brand 로 내 브랜드 강조)
-            "summary": {
-                "total_store_count": len(area["stores"]),  # 상권 안 모든 업종 점포
-                "same_industry_count": same_total,
-                "independent_count": len(independent),
-                "franchise_count": len(franchise),
-                "first_floor_count": first_floor,
-                "first_floor_ratio": round(first_floor / same_total, 3) if same_total else None,
-                "same_brand_count": sum(1 for x in franchise if x["is_my_brand"]) if brand else None,
-                "model_store_count": model["count"] if model else None,  # 모델 기준 분기 점포 수 (비교용)
-                "model_base_quarter": model["base_quarter"] if model else None,
-                "change_vs_model": same_total - model["count"] if model else None,
-            },
-            "notice": "프랜차이즈 여부는 상호명과 공정위 브랜드 목록을 비교한 추정입니다. 점포 수 기준이 모델 데이터와 달라 차이가 있을 수 있습니다.",
-        }
-
-    # [분석 입력 화면 업종 선택] 이 상권에서 업종별로 분석이 가능한지 알려준다
-    async def list_area_industries(self, trdar_code: str) -> list:
-        """상권 기준 업종 목록과 분석 가능 여부 (analyzed / noRecord / unsupported)"""
-        items = await asyncio.to_thread(insights.area_industry_list, trdar_code)
-        if not items:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "존재하지 않는 상권 코드입니다.")
-        # 프론트 업종(대·중·소)에 상태를 붙일 수 있게, 각 모델 업종에 연결된 프론트 업종을 같이 준다
-        front = front_industries_by_code()
-        return [{**item, "frontIndustries": front.get(item["industryCode"], [])} for item in items]
-
-    # [공통 본인 확인] 본인의 분석 조건이 아니면 404
-    async def _get_own_input(self, user_id: int, input_id: int):
-        inp = await self.input_repo.get_input(input_id, user_id)
-        if inp is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "분석 조건을 찾을 수 없습니다.")
-        return inp
+        await self.input_repo.create_analysis({
+            "input_id": input_id,
+            "analysis_total_score": None,  # 점수 기준 확정 전
+            "analysis_grade": None,
+            "analysis_predicted_sales": result["예측_매출_합계"],
+            "analysis_predict_quarter": quarter,
+            "analysis_model_version": MODEL_VERSION,
+            "analysis_data_quarter": previous_quarter_code(quarter),
+            "analysis_result_detail": result,
+        })
+        return result
 
     # [내 분석 목록] 본인이 분석 조건을 입력한 목록 (저장 여부와 상관없음)
     async def list_my_analyses(self, user_id: int) -> list[MyAnalysisOptionDTO]:
@@ -351,8 +186,11 @@ class AnalysisService:
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "상권 데이터 파일(app/data/analysis_input/seoul_trdar.csv)이 없습니다.",
             )
-        # 서버 시작 후 첫 호출은 모델 로드(수 초)가 걸리므로 이벤트 루프를 막지 않게 별도 스레드에서 확인
-        sales_areas = await asyncio.to_thread(sales_area_codes)
+        # 예측표 DB 를 처음 읽을 때 시간이 걸릴 수 있으므로 이벤트 루프를 막지 않게 별도 스레드에서 확인
+        try:
+            forecast_areas = await asyncio.to_thread(self.prediction_repo.all_area_codes)
+        except FileNotFoundError:
+            forecast_areas = None
         results = []
         for area in search_trdar(keyword, SEARCH_LIMIT):
             center = get_trdar_center(area["code"])
@@ -360,9 +198,25 @@ class AnalysisService:
                 **area,
                 center_lat=center[0] if center else None,
                 center_lng=center[1] if center else None,
-                has_sales_data=None if sales_areas is None else area["code"] in sales_areas,
+                has_sales_data=None if forecast_areas is None else area["code"] in forecast_areas,
             ))
         return results
+
+    # [상권 목록] 예측 데이터가 있는 상권만 (예측표 DB 의 상권 코드 + 상권 이름 파일)
+    async def list_areas_with_data(self) -> list[dict]:
+        try:
+            codes = await asyncio.to_thread(self.prediction_repo.all_area_codes)
+        except FileNotFoundError:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "예측표 DB 파일이 없습니다.")
+        names = {a["code"]: a for a in load_trdar_list()}
+        items = []
+        for code in codes:
+            area = names.get(code)
+            if area is None:  # 이름 파일에 없는 상권은 목록에 넣지 않는다
+                continue
+            items.append({"code": code, "name": area["name"], "gu": area["gu"], "dong": area["dong"]})
+        items.sort(key=lambda x: (x["gu"], x["name"]))
+        return items
 
     # [지도 폴리곤] 좌표가 속한 상권(없으면 가까운 상권)을 찾는다
     def locate_areas(self, lat: float, lng: float, nearby_m: int) -> AreaLocateResponseDTO:
@@ -401,10 +255,110 @@ class AnalysisService:
         contains = [b for b in brands if key in normalize(b["name"]) and b not in starts]
         return [BrandSearchResponseDTO(**b) for b in (starts + contains)[:SEARCH_LIMIT]]
 
+    # [입력 화면 업종 선택] 지원하는 업종 전체와, 이 상권에 예측 데이터가 있는지 (analyzed / noRecord)
+    async def list_area_industries(self, trdar_code: str) -> list:
+        if not exists_trdar(trdar_code):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "존재하지 않는 상권 코드입니다.")
+        groups = await asyncio.to_thread(self.prediction_repo.groups_for_area, int(trdar_code))
+        front = front_industries_by_code()
+        items = []
+        for code in industry_group.all_codes():
+            status_value = "analyzed" if industry_group.group_of(code) in groups else "noRecord"
+            items.append({
+                "industryCode": code,
+                "industryName": label_by_code(code) or code,
+                "status": status_value,
+                "frontIndustries": front.get(code, []),
+            })
+        return items
+
+    # [상권 안 현재 점포] 지도 점 표시 + 경쟁 현황 카드 (일반/프랜차이즈 분리)
+    # [추가 정보] 예전 화면의 추가 정보 (업종 순위, 매출 추이, 구·서울 비교, 프랜차이즈 비중). 모델을 쓰지 않고 데이터로 계산한다
+    async def get_insights(self, user_id: int, input_id: int) -> dict:
+        inp = await self._get_own_input(user_id, input_id)
+        industry_cd = inp.input_industry_small
+        if industry_cd is None or insights.industry_name(industry_cd) is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "지원하지 않는 업종입니다.")
+        return await asyncio.to_thread(self._build_insights, inp, industry_cd)
+
+    def _build_insights(self, inp, industry_cd: str) -> dict:
+        trdar = str(inp.input_trdar_cd)
+        areas = insights.area_industries(trdar, industry_cd)
+        return {
+            "area_code": trdar,
+            "industry_code": industry_cd,
+            "industry_name": insights.industry_name(industry_cd),
+            "base_quarter": insights.latest_quarter(),
+            "has_sales_data": areas is not None,
+            "area_industries": areas,
+            "sales_trend": insights.sales_trend(trdar, industry_cd),
+            "area_compare": insights.area_compare(trdar, industry_cd),
+            "franchise": insights.franchise_share(trdar, industry_cd),
+            "notice": "추가 정보는 최근 분기 데이터 기준입니다.",
+        }
+
+    async def get_area_stores(self, trdar_code: str, industry_code: str | None, large: str | None,
+                              mid: str | None, small: str | None, brand: str | None) -> dict:
+        """상권 안 현재 점포: 선택 업종과 같은 점포(일반/프랜차이즈 분리) + 경쟁 현황 카드용 요약"""
+        if industry_code is None and large and mid and small:
+            industry_code = to_industry_code(large, mid, small)
+        if industry_code is None or not has_rule(industry_code):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "업종을 확인할 수 없습니다. industry_code 또는 업종 대·중·소분류를 보내 주세요.")
+
+        try:
+            area = await get_area_stores(trdar_code)
+            if area is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "존재하지 않는 상권 코드입니다.")
+            classified = await classify_stores(area["stores"], industry_code, brand)
+        except StoreApiError as e:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e))
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "점포 정보를 불러오지 못했습니다.")
+
+        independent, franchise = classified["same_industry_stores"], classified["franchise_stores"]
+        same_total = len(independent) + len(franchise)
+        first_floor = sum(1 for x in independent + franchise if x["floor"] == "1")
+        return {
+            "area_code": trdar_code,
+            "industry_code": industry_code,
+            "industry_name": label_by_code(industry_code),
+            "data_month": area["stdr_ym"],  # 상가정보 기준월 (YYYYMM)
+            "same_industry_stores": independent,  # 선택 업종 일반 점포 (지도 점 1종류)
+            "franchise_stores": franchise,  # 선택 업종 프랜차이즈 점포 (지도 점 다른 종류, is_my_brand 로 내 브랜드 강조)
+            "summary": {
+                "total_store_count": len(area["stores"]),  # 상권 안 모든 업종 점포
+                "same_industry_count": same_total,
+                "independent_count": len(independent),
+                "franchise_count": len(franchise),
+                "first_floor_count": first_floor,
+                "first_floor_ratio": round(first_floor / same_total, 3) if same_total else None,
+                "same_brand_count": sum(1 for x in franchise if x["is_my_brand"]) if brand else None,
+            },
+            "notice": "프랜차이즈 여부는 상호명과 공정위 브랜드 목록을 비교한 추정입니다.",
+        }
+
+    # [공통 본인 확인] 본인의 분석 조건이 아니면 404
+    async def _get_own_input(self, user_id: int, input_id: int):
+        inp = await self.input_repo.get_input(input_id, user_id)
+        if inp is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "분석 조건을 찾을 수 없습니다.")
+        return inp
+
 
 # [공통 변환] DB 숫자(Decimal)를 float 로 바꾼다
 def _num(v):
     return None if v is None else float(v)
+
+
+def _condition_args(inp) -> tuple:
+    """저장된 분석 조건 -> build_condition 의 인자 (요일, 시간대, 성별, 연령대)"""
+    days = list(inp.input_operating_days or "")  # "월화수" -> ["월", "화", "수"]
+    slots = [s for s in (inp.input_operating_slots or "").split(",") if s]
+    ages_text = inp.input_target_ages or ""
+    ages = None if not ages_text else (ANY if ages_text == ANY else ages_text.split(","))
+    return days, slots, inp.input_target_gender, ages
 
 
 # [목록 표시] 분석 조건으로 목록의 제목과 요약을 만든다
@@ -413,103 +367,34 @@ def input_title(inp) -> tuple[str, str]:
     area = find_trdar(inp.input_trdar_cd)
     place = area["name"] if area else inp.input_trdar_cd
     gu = area["gu"] if area else ""
-    parts = [gu, inp.input_industry_small, inp.input_use_purpose]
-    return f"{place} · {inp.input_industry_small}", " · ".join(p for p in parts if p)
-
-
-def _score(ind: dict, key: str) -> float | None:
-    return ind.get(key, {}).get("score")
-
-
-def next_quarter(q: str) -> str:
-    """'20254' -> '20261'"""
-    year, qtr = int(q[:4]), int(q[4])
-    return f"{year + 1}1" if qtr == 4 else f"{year}{qtr + 1}"
-
-
-def foot_traffic(stats: dict) -> dict:
-    """화면의 유동인구 차트용 값 (상권 기준, 연령·시간대·요일)"""
-    return {
-        "age": {k: float(stats.get(f"연령대_{k}_유동인구_수", 0.0)) for k in ["10", "20", "30", "40", "50", "60_이상"]},
-        "hour": {k: float(stats.get(f"시간대_{k}_유동인구_수", 0.0)) for k in ["00_06", "06_11", "11_14", "14_17", "17_21", "21_24"]},
-        "weekday": {k: float(stats.get(f"{k}_유동인구_수", 0.0)) for k in ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"]},
-    }
-
-
-def no_data_values(input_id: int, industry_cd: str, base_q: str) -> dict:
-    """이 상권·업종의 통계가 없을 때 저장하는 값 (점수는 비우고 안내 문구를 넣는다)"""
-    return {
-        "input_id": input_id,
-        "analysis_closure_grade": None,
-        "analysis_data_quarter": base_q,
-        "analysis_model_version": MODEL_VERSION,
-        "analysis_result_detail": {
-            "industry_code": industry_cd,
-            "estimate_type": "noData",
-            "no_data_reason": "noRecord",
-            "data_notice": "이 상권·업종의 데이터가 없어 점수를 계산하지 않았습니다.",
-            "scoring_version": SCORING_VERSION,
-            "indicators": {},
-            "risks": [],
-            "improvements": [],
-        },
-    }
-
-
-# [결과 응답 변환] 저장된 분석을 프론트 Analysis 형태(snake_case)로 바꾼다
-def to_result(a, inp=None) -> dict:
-    return {
-        "analysis_id": a.analysis_id,
-        "input_id": a.input_id,
-        "analysis_total_score": _num(a.analysis_total_score),
-        "analysis_grade": a.analysis_grade,
-        "analysis_sales_score": _num(a.analysis_sales_score),
-        "analysis_competition_score": _num(a.analysis_competition_score),
-        "analysis_customer_score": _num(a.analysis_customer_score),
-        "analysis_time_score": _num(a.analysis_time_score),
-        "analysis_closure_score": _num(a.analysis_closure_score),
-        "analysis_stability_score": _num(a.analysis_stability_score),
-        "analysis_closure_grade": a.analysis_closure_grade,
-        "analysis_predicted_sales": a.analysis_predicted_sales,
-        "analysis_predict_quarter": a.analysis_predict_quarter,
-        "analysis_model_version": a.analysis_model_version,
-        "analysis_data_quarter": a.analysis_data_quarter,
-        "analysis_result_detail": dict(a.analysis_result_detail or {}),
-        "analysis_is_saved": a.analysis_is_saved,
-        "analysis_created_at": a.analysis_created_at.isoformat() if a.analysis_created_at else None,
-    }
-
-
-# [입력 변환] 화면의 운영 시간 선택을 시작·종료 시각으로 바꾼다
-def to_operating_hours(slots: list[str]) -> tuple[time | None, time | None]:
-    picked = [s for s in OPERATING_SLOTS if s in slots]
-    if not picked:
-        return None, None
-    start = OPERATING_SLOTS[picked[0]][0]
-    end = OPERATING_SLOTS[picked[-1]][1]
-    return time(start), time(end)
+    industry = label_by_code(inp.input_industry_small) or inp.input_industry_small
+    parts = [gu, industry, inp.input_use_purpose]
+    return f"{place} · {industry}", " · ".join(p for p in parts if p)
 
 
 # [입력 변환] 화면에서 받은 값을 DB 저장 형태로 바꾼다
 def to_input_values(dto: AnalysisInputCreateDTO) -> dict:
-    opening, closing = to_operating_hours(dto.operating_times)
     is_franchise = FRANCHISE_MAP.get(dto.is_franchise or "")
+    if isinstance(dto.target_ages, str):
+        ages_text = dto.target_ages or None  # "상관없음"
+    else:
+        ages_text = ",".join(dto.target_ages)[:50] or None  # 예: "청년,중년"
 
     return {
         "input_trdar_cd": dto.trdar_cd,
-        "input_industry_large": dto.industry_large,
-        "input_industry_mid": dto.industry_mid,
-        "input_industry_small": dto.industry_small,
+        "input_industry_small": dto.industry_code,
         "input_store_size": dto.store_size or None,
         "input_is_franchise": is_franchise,
         "input_franchise_brand": dto.franchise_brand if is_franchise else None,
-        "input_opening_time": opening,
-        "input_closing_time": closing,
-        "input_operating_days": "".join(d for d in dto.operating_days if d in "월화수목금토일") or None,  # 예: "월화수금"
-        "input_target_ages": ",".join(dto.target_ages)[:50] or None,
+        "input_opening_time": None,  # 운영 시간은 시간대 목록(input_operating_slots)으로 저장한다
+        "input_closing_time": None,
+        "input_operating_days": "".join(d for d in dto.operating_days if d in ALL_DAYS) or None,  # 예: "월화수"
+        "input_operating_slots": ",".join(s for s in dto.operating_times if s in ALL_SLOTS) or None,  # 예: "오전,오후"
+        "input_target_ages": ages_text,
         "input_target_gender": dto.target_gender or None,
         "input_extra_note": dto.extra_note or None,
-        "input_use_purpose": dto.business_status,
+        "input_use_purpose": dto.business_status or None,  # 분석 목적은 선택 항목
+        "input_deposit_min": None if dto.deposit_min is None else dto.deposit_min * MANWON,
         "input_deposit_budget": dto.deposit_max * MANWON,
         "input_monthly_rent_max": dto.monthly_rent_max,
         "input_interior_budget_max": dto.interior_budget_max,

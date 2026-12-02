@@ -9,6 +9,20 @@ from app.dependencie.auth_dependency import get_current_user
 router = APIRouter()
 
 
+# 예측 데이터가 있는 상권 전체 목록 (입력 화면 상권 드롭다운). 예측표 DB 의 상권 코드 + 상권 이름
+@router.get(
+    "/areas/with-data",
+    summary="예측 데이터가 있는 상권 목록",
+    response_model=ApiResponseDTO
+)
+async def list_areas_with_data(
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    items = await analysis_service.list_areas_with_data()
+
+    return ApiResponseDTO(success=True, message="상권 목록 조회 성공", data=items)
+
+
 # 상권 검색 (희망 지역 자동완성)
 @router.get(
     "/areas",
@@ -127,23 +141,7 @@ async def search_franchises(
     )
 
 
-# 분석 실행 (저장된 조건 + 상권 통계로 모델 예측·항목별 점수 계산 후 결과 저장). 같은 조건이면 저장된 결과를 돌려준다.
-@router.post(
-    "/{input_id}/run",
-    summary="분석 실행",
-    response_model=ApiResponseDTO
-)
-async def run_analysis(
-    input_id: int,
-    user_claims: UserClaimDTO = Depends(get_current_user),
-    analysis_service: AnalysisService = Depends(get_analysis_service)
-):
-    result = await analysis_service.run_analysis(user_claims.user_id, input_id)
-
-    return ApiResponseDTO(success=True, message="분석 성공", data=result)
-
-
-# 분석 결과 추가 정보 (업종 순위, 매출 추세, 다른 업종 추천, 구·서울 비교, 프랜차이즈 비중)
+# 분석 결과 추가 정보 (업종 순위, 매출 추이, 구·서울 비교, 프랜차이즈 비중). 데이터로 계산한다
 @router.get(
     "/{input_id}/insights",
     summary="분석 결과 추가 정보",
@@ -157,6 +155,22 @@ async def get_analysis_insights(
     data = await analysis_service.get_insights(user_claims.user_id, input_id)
 
     return ApiResponseDTO(success=True, message="추가 정보 조회 성공", data=data)
+
+
+# 분석 실행 (저장된 조건으로 예측표 DB 를 조회해 예측 매출·주변 평균을 계산하고 저장). 같은 모델 버전의 저장 결과가 있으면 그대로 돌려준다.
+@router.post(
+    "/{input_id}/run",
+    summary="분석 실행",
+    response_model=ApiResponseDTO
+)
+async def run_analysis(
+    input_id: int,
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    result = await analysis_service.run_analysis(user_claims.user_id, input_id)
+
+    return ApiResponseDTO(success=True, message="분석 성공", data=result)
 
 
 # 내 분석 조건 목록 (저장 여부와 상관없이 입력한 것 전부, 최근 10개)
