@@ -7,6 +7,10 @@ from app.model.user_model import User
 from app.schema.user_schema import UserCreateDTO, UserClaimDTO
 from sqlalchemy import insert, select, update, delete, func, exists
 
+# 탈퇴한 회원 표시 값
+WITHDRAWN_STATUS = "WITHDRAWN"
+WITHDRAWN_NICKNAME = "탈퇴한 회원"
+
 
 class UserRepository:
 
@@ -136,11 +140,40 @@ class UserRepository:
         return updated_user
 
 
-    # 7. 회원 삭제
+    # 7. 회원 삭제 (실제 DELETE - 다른 테이블에서 참조 중이면 외래키 때문에 실패하므로 탈퇴에는 쓰지 않음)
     async def delete_user(self, user_id: int) -> bool:
         query = (
             delete(User)
             .where(User.user_id == user_id)
+        )
+
+        result = await self.db.execute(query)
+        await self.db.commit()
+        return result.rowcount > 0
+
+
+    # 8. 회원 탈퇴 처리 (행은 남기고 개인정보를 지움)
+    #    - 게시글·댓글·결제 등이 users를 참조하고 있어서 행을 지우면 외래키 오류가 난다
+    #    - 이메일/소셜 ID를 바꿔 같은 이메일로 다시 가입할 수 있게 하고, 로그인은 더 이상 안 되게 한다
+    async def withdraw_user(self, user_id: int) -> bool:
+        query = (
+            update(User)
+            .where(User.user_id == user_id, User.user_status != WITHDRAWN_STATUS)
+            .values(
+                user_status=WITHDRAWN_STATUS,
+                user_email=f"withdrawn_{user_id}@withdrawn.startfit",
+                user_password=None,
+                user_provider_id=None,
+                user_name=None,
+                user_nickname=WITHDRAWN_NICKNAME,
+                user_phone="-",
+                user_profile="/users/default.jpg",
+                user_interest_region=None,
+                user_interest_industry=None,
+                user_agree_marketing=False,
+                user_deleted_at=func.now(),
+                user_updated_at=func.now(),
+            )
         )
 
         result = await self.db.execute(query)

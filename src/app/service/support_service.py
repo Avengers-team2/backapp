@@ -15,10 +15,11 @@ log = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 30 * 60
 RETRY_AFTER_SECONDS = 60
-RESULT_LIMIT = 60
+RESULT_LIMIT = 300
 SUMMARY_LENGTH = 120
 
 STATUS_WORDS: dict[str, list[str]] = {
+    "창업 예정": ["예비"],
     "예비 창업자": ["예비"],
     "운영 중": ["소상공인", "기창업", "운영"],
     "폐업 예정": ["재기", "재창업", "폐업"],
@@ -36,31 +37,39 @@ _rows: list[dict] = []
 _fetched_at = 0.0
 _failed_at = 0.0
 _lock = asyncio.Lock()
+_refreshing: asyncio.Task | None = None
+
+
+async def _refresh() -> None:
+    global _rows, _fetched_at, _failed_at
+    try:
+        results = await collect_all()
+    except CollectError:
+        _failed_at = time.monotonic()
+        return
+    rows = [row for source_rows in results.values() for row in source_rows]
+    if not rows:
+        _failed_at = time.monotonic()
+        return
+    _rows = rows
+    _fetched_at = time.monotonic()
+    log.info("지원사업 공고 %d건 로드", len(rows))
 
 
 async def load_programs() -> list[dict]:
-    global _rows, _fetched_at, _failed_at
-    if _rows and time.monotonic() - _fetched_at < CACHE_TTL_SECONDS:
+    global _refreshing
+    if _rows:
+        if time.monotonic() - _fetched_at >= CACHE_TTL_SECONDS and (_refreshing is None or _refreshing.done()):
+            _refreshing = asyncio.create_task(_refresh())
         return _rows
     async with _lock:
-        if _rows and time.monotonic() - _fetched_at < CACHE_TTL_SECONDS:
+        if _rows:
             return _rows
-        if not _rows and _failed_at and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
+        if _failed_at and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        try:
-            results = await collect_all()
-        except CollectError:
-            _failed_at = time.monotonic()
-            raise
-        rows = [row for source_rows in results.values() for row in source_rows]
-        if not rows:
-            _failed_at = time.monotonic()
-            if _rows:
-                return _rows
+        await _refresh()
+        if not _rows:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        _rows = rows
-        _fetched_at = time.monotonic()
-        log.info("지원사업 공고 %d건 로드", len(rows))
         return _rows
 
 
@@ -87,9 +96,31 @@ def _match_keyword(row: dict, keyword: str, scope: SearchScope) -> bool:
     return any(keyword in _normalize(f) for f in fields)
 
 
+SEOUL_GU = [
+    "종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구", "강북구", "도봉구",
+    "노원구", "은평구", "서대문구", "마포구", "양천구", "강서구", "구로구", "금천구", "영등포구", "동작구",
+    "관악구", "서초구", "강남구", "송파구", "강동구",
+]
+
+OTHER_REGIONS = [
+    "부산", "대구", "인천", "광주", "대전", "울산", "세종",
+    "경기", "강원", "충북", "충남", "충청", "전북", "전남", "전라",
+    "경북", "경남", "경상", "제주",
+    "수원", "성남", "고양", "용인", "부천", "안산", "안양", "화성", "평택", "시흥",
+    "김포", "파주", "의정부", "하남", "과천", "광명", "남양주", "춘천", "원주", "강릉",
+    "청주", "천안", "아산", "전주", "군산", "여수", "순천", "목포", "포항", "구미",
+    "경주", "안동", "창원", "김해", "진주", "거제",
+]
+
+
 def _in_seoul(row: dict) -> bool:
-    regions = row["regions"]
-    return not regions or NATIONWIDE in regions or "서울" in regions
+    title = row["title"] or ""
+    organization = row["organization"] or ""
+    if any(name in title for name in OTHER_REGIONS):
+        return False
+    if "서울" in row["regions"] or "서울" in title or "서울" in organization:
+        return True
+    return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
 
 
 def _relevance(row: dict, status_words: list[str], industry_words: list[str]) -> int:
@@ -149,7 +180,7 @@ class SupportService:
 
         today = date.today()
         word = _normalize(keyword)
-        rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope)]
+        rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope) and _in_seoul(r)]
         rows.sort(key=_deadline_key)
 
         if input_id is not None:

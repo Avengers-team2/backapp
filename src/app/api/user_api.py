@@ -8,6 +8,9 @@ from app.schema.s3_schema import ImageUploadResponseDTO, FileUploadResponseDTO
 from app.enum.s3_enum import S3Folder
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.admin_dependency import require_admin
+from app.schema.admin_schema import AdminClaimDTO
+from app.enum.user_enum import UserProvider
 
 
 router = APIRouter()
@@ -51,6 +54,11 @@ async def join(
     user: UserCreateDTO,
     user_service: UserService = Depends(get_user_service)
 ):
+    # 소셜 가입은 소셜 인증 토큰을 확인하는 /auth/join 으로만 받는다
+    # (여기로 소셜 가입을 받으면 남의 소셜 계정 정보로 미리 가입해 둘 수 있음)
+    if user.user_provider != UserProvider.LOCAL:
+        raise HTTPException(status_code=400, detail="소셜 회원가입은 /auth/join 으로 진행해주세요.")
+
     user_claim: UserClaimDTO = await user_service.join(user)
 
     return ApiResponseDTO(
@@ -90,6 +98,7 @@ async def me(
 async def get_user_by_email_and_provider(
     user_email: str = Query(...),
     user_provider: str = Query(...),
+    admin: AdminClaimDTO = Depends(require_admin),  # 다른 회원 개인정보라 관리자만
     user_service: UserService = Depends(get_user_service)
 ):
     found_user = await user_service.get_user_response_by_email_and_provider(user_email, user_provider)
@@ -107,6 +116,7 @@ async def get_user_by_email_and_provider(
 )
 async def get_user_by_id(
     user_id: int,
+    admin: AdminClaimDTO = Depends(require_admin),  # 다른 회원 개인정보라 관리자만 (본인은 POST /users/me)
     user_service: UserService = Depends(get_user_service)
 ):
     found_user = await user_service.get_user_by_id(user_id)
@@ -125,6 +135,7 @@ async def get_user_by_id(
 async def get_users(
     offset: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
+    admin: AdminClaimDTO = Depends(require_admin),  # 전체 회원 목록은 관리자만
     user_service: UserService = Depends(get_user_service)
 ):
     page_result = await user_service.get_users_paging(offset, limit)
