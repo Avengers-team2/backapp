@@ -96,9 +96,31 @@ def _match_keyword(row: dict, keyword: str, scope: SearchScope) -> bool:
     return any(keyword in _normalize(f) for f in fields)
 
 
+SEOUL_GU = [
+    "종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구", "강북구", "도봉구",
+    "노원구", "은평구", "서대문구", "마포구", "양천구", "강서구", "구로구", "금천구", "영등포구", "동작구",
+    "관악구", "서초구", "강남구", "송파구", "강동구",
+]
+
+OTHER_REGIONS = [
+    "부산", "대구", "인천", "광주", "대전", "울산", "세종",
+    "경기", "강원", "충북", "충남", "충청", "전북", "전남", "전라",
+    "경북", "경남", "경상", "제주",
+    "수원", "성남", "고양", "용인", "부천", "안산", "안양", "화성", "평택", "시흥",
+    "김포", "파주", "의정부", "하남", "과천", "광명", "남양주", "춘천", "원주", "강릉",
+    "청주", "천안", "아산", "전주", "군산", "여수", "순천", "목포", "포항", "구미",
+    "경주", "안동", "창원", "김해", "진주", "거제",
+]
+
+
 def _in_seoul(row: dict) -> bool:
-    regions = row["regions"]
-    return not regions or NATIONWIDE in regions or "서울" in regions
+    title = row["title"] or ""
+    organization = row["organization"] or ""
+    if any(name in title for name in OTHER_REGIONS):
+        return False
+    if "서울" in row["regions"] or "서울" in title or "서울" in organization:
+        return True
+    return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
 
 
 def _relevance(row: dict, status_words: list[str], industry_words: list[str]) -> int:

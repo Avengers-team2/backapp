@@ -136,7 +136,7 @@ def _normalize_kstartup(i: dict) -> Row:
 # ---------------------------------------------------------------------------
 # 중소벤처기업부
 # ---------------------------------------------------------------------------
-async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 30) -> list[Row]:
+async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 5) -> list[Row]:
     """
     최신순으로 받다가, 한 페이지의 마감일 있는 공고가 전부 마감이면 중단.
     접수 기간이 없는 글(결과 발표·안내 등)은 매칭 대상이 아니므로 제외.
@@ -154,8 +154,6 @@ async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 30) -> list[Row]
         page_rows = [_normalize_mss(i) for i in items]
         dated = [r for r in page_rows if r["end_date"]]
         rows.extend(r for r in dated if not _is_ended(r, today))
-        if dated and all(_is_ended(r, today) for r in dated):
-            break
     return rows
 
 
