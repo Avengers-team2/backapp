@@ -96,6 +96,16 @@ class ReportJobRepository:
         await self.db.execute(query)
         await self.db.commit()
 
+    # 8. 연결한 상권 분석 번호 저장 (검토 시작 때)
+    async def set_analysis_id(self, report_job_id: int, analysis_id: int | None) -> None:
+        query = (
+            update(ReportJob)
+            .where(ReportJob.report_job_id == report_job_id)
+            .values(report_job_analysis_id=analysis_id)
+        )
+        await self.db.execute(query)
+        await self.db.commit()
+
 
 # 주입 팩토리 메서드
 def get_report_job_repository(db: AsyncSession = Depends(get_postgresql_db)):

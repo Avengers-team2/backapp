@@ -2,6 +2,8 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel  # JS 카멜 -> Snake로 변경해서 받기
 
+from app.schema.report_compare_schema import AreaComparison
+
 # VO
 class ReportExportVO(BaseModel):
     export_id: int
@@ -54,6 +56,65 @@ class ReportResultFinanceDTO(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
+# 연결한 상권 분석의 세부 점수
+class LinkedAnalysisSubScoresDTO(BaseModel):
+    sales: float | None = None
+    competition: float | None = None
+    customer: float | None = None
+    time: float | None = None
+    closure: float | None = None
+    stability: float | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 연결한 상권 분석에 사용자가 입력한 조건
+class LinkedAnalysisInputsDTO(BaseModel):
+    target_ages: str | None = None
+    target_gender: str | None = None
+    opening_time: str | None = None         # "09:00"
+    closing_time: str | None = None
+    operating_days: str | None = None
+    is_franchise: bool | None = None
+    franchise_brand: str | None = None
+    store_size: str | None = None
+    deposit_budget: int | None = None
+    monthly_rent_max: int | None = None
+    interior_budget_max: int | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 상권 적합도 카드의 지표 한 줄 (예: 주 고객층 / 20~30대)
+class KeyIndicatorDTO(BaseModel):
+    key: str
+    label: str
+    value: str
+    note: str | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 기획서와 연결한 상권 분석 요약
+class LinkedAnalysisDTO(BaseModel):
+    analysis_id: int
+    input_id: int                           # 결과 화면 주소용 (analysis_id 아님)
+    area_code: str                          # 상권 코드 (input_trdar_cd)
+    area_name: str | None = None            # 상권 이름 (예: 역삼역), 못 찾으면 null
+    region: str
+    industry: str
+    saved_at: datetime | None = None
+    score: float | None = None              # 종합 적합도
+    grade: str | None = None
+    sub_scores: LinkedAnalysisSubScoresDTO
+    predicted_sales: int | None = None
+    predict_quarter: str | None = None
+    inputs: LinkedAnalysisInputsDTO
+    key_indicators: list[KeyIndicatorDTO] = []   # 계산할 수 없으면 빈 배열
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
 # 결과 화면 응답 (GET /reports/jobs/{id}/result)
 class ReportResultDTO(BaseModel):
     report_job_id: int
@@ -75,3 +136,6 @@ class ReportResultDTO(BaseModel):
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
+    # 아래 둘은 상권 분석을 연결하지 않았으면 null
+    linked_analysis: LinkedAnalysisDTO | None = None
+    area_comparison: AreaComparison | None = None

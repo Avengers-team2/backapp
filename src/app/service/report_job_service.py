@@ -18,9 +18,11 @@ from app.repository.report_analysis_repository import ReportAnalysisRepository, 
 from app.repository.report_export_repository import ReportExportRepository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
 from app.schema.common_schema import PageResponseDTO
+from app.schema.report_compare_schema import AreaCompareRow, AreaComparison, AreaCompareHighlight, AreaCompareInsight
 from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
 from app.service.report_ai_service import analyze_report
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
+from app.util.report_area_compare_util import build_detail_comparison
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_score_util import apply_finance_cap
@@ -30,7 +32,8 @@ from app.util.trdar_util import find_trdar
 
 log = ensure_log_output(logging.getLogger(__name__))
 
-ALLOWED_FILE_TYPES = {"pdf", "docx"}        # 기획서 허용 형식 (hwp는 팀 결정 후 추가)
+ALLOWED_FILE_TYPES = {"pdf", "docx", "png", "jpg", "jpeg"}   # 기획서 허용 형식 (이미지는 베타, hwp는 팀 결정 후 추가)
+IMAGE_FILE_TYPES = {"png", "jpg", "jpeg"}
 MAX_FILE_SIZE = 10 * 1024 * 1024            # 10MB (s3_api와 동일)
 ANALYSIS_OPTION_LIMIT = 20                  # 연결할 상권 분석 목록 최대 개수
 DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED}   # 시작 전이거나 실패한 것만 삭제 가능
@@ -57,7 +60,7 @@ class ReportJobService:
         file_type = os.path.splitext(file_name)[1].lower().lstrip(".")   # "카페.PDF" → "pdf"
 
         if file_type not in ALLOWED_FILE_TYPES:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "PDF, DOCX 파일만 업로드할 수 있습니다.")
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "PDF, DOCX, PNG, JPG 파일만 업로드할 수 있습니다.")
 
         content = await file.read()
         if not content:
@@ -66,7 +69,7 @@ class ReportJobService:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "파일은 10MB 이하만 업로드할 수 있습니다.")
 
         file_hash = hashlib.sha256(content).hexdigest()
-        page_count = count_pdf_pages(content) if file_type == "pdf" else None
+        page_count = count_pdf_pages(content) if file_type == "pdf" else (1 if file_type in IMAGE_FILE_TYPES else None)
 
         # 위에서 끝까지 읽었으니 처음으로 되돌린 뒤 S3에 올린다.
         await file.seek(0)
@@ -100,6 +103,8 @@ class ReportJobService:
         notices: list[str] = []
         if analysis_id is not None:
             notices = await self._check_linked_analysis(user_id, job, analysis_id, force)
+            # 불일치 검사를 통과했으니 어떤 상권 분석과 연결했는지 저장한다. (결과 화면의 상권 비교용)
+            await self.report_job_repo.set_analysis_id(report_job_id, analysis_id)
 
         await self.report_job_repo.update_status(report_job_id, ReportStatus.FILE_CHECK)
 
@@ -235,6 +240,8 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             text = await asyncio.to_thread(extract_report_text, content, job.report_job_file_type)
 
             if not has_enough_text(text):
+                if job.report_job_file_type in IMAGE_FILE_TYPES:
+                    raise ReviewFailed("이미지에서 기획서 글자를 충분히 읽지 못했어요. 사업계획서 화면을 글씨가 잘 보이게 캡처해 다시 올리거나, PDF·DOCX로 올려 주세요.")
                 raise ReviewFailed("글자를 읽을 수 없는 파일입니다. 스캔 이미지가 아닌, 글자가 들어 있는 PDF·DOCX로 다시 올려 주세요.")
 
             # 2단계: AI 검토 (Gemini)
@@ -249,7 +256,10 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             await repo.update_status(report_job_id, ReportStatus.SUMMARIZING)
             result = apply_finance_cap(result)   # 재무 불일치 시 수익성 최대 '보통' (합의 기준)
             export_key = await save_report_pdf(s3_service, result, job.report_job_file_name)
-            await export_repo.create_export(report_job_id, export_key, result.model_dump(mode="json"))
+            result_json = result.model_dump(mode="json")
+            # 연결한 상권 분석이 있으면 상권 비교를 같이 저장한다. (실패해도 검토는 계속, 없으면 None)
+            result_json["area_comparison"] = await build_area_comparison(db, job, text)
+            await export_repo.create_export(report_job_id, export_key, result_json)
 
             await repo.update_status(report_job_id, ReportStatus.COMPLETED)
 
@@ -261,6 +271,60 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             traceback.print_exc()   # 원인은 서버 터미널에서 확인
             await db.rollback()
             await repo.update_status(report_job_id, ReportStatus.FAILED, failure_message(e))
+
+
+# 연결한 상권 분석과 기획서를 비교한 값 (areaComparison). 연결 안 했거나 실패하면 None
+#  - 필수 조건(지역·업종) 2줄: 검토 시작 때 쓴 judge_area 판단을 다시 써서 만든다 (글자 비교만 해서 Gemini는 쓰지 않음)
+#  - 상세 조건: util/report_area_compare_util.build_detail_comparison (팀장님 작성 예정, 지금은 빈 값)
+async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
+    if job.report_job_analysis_id is None:
+        return None
+    try:
+        found = await ReportAnalysisRepository(db).get_owned(job.report_job_analysis_id, job.user_id)
+        if found is None:
+            return None
+        analysis, inp = found
+
+        area = find_trdar(inp.input_trdar_cd)
+        judgment = judge_area(
+            text,
+            analysis_gu=area["gu"] if area else "",
+            analysis_dong=area["dong"] if area else "",
+            analysis_place=area["name"] if area else "",
+            analysis_industry=inp.input_industry_small,
+            analysis_industry_code=to_industry_code(
+                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
+            ),
+            file_name=job.report_job_file_name,
+            force=True,   # 막지 않고 일치 여부 플래그만 받는다
+        )
+
+        def required_row(key: str, label: str, analysis_value: str, note: str | None, plan_value: str, mismatch: bool):
+            return AreaCompareRow(
+                group="required", key=key, label=label,
+                analysis_value=analysis_value, analysis_note=note,
+                plan_value=plan_value or None,
+                result="MISSING" if not plan_value else ("DIFF" if mismatch else "MATCH"),
+            )
+
+        rows = [
+            required_row("region", "지역", _region_label(inp.input_trdar_cd),
+                         area["name"] if area else None, judgment.plan_region, judgment.region_mismatch),
+            required_row("industry", "업종", inp.input_industry_small, None,
+                         judgment.plan_industry, judgment.industry_mismatch),
+        ]
+
+        detail_rows, highlights, insight = build_detail_comparison(text, analysis, inp)
+        comparison = AreaComparison(
+            rows=rows + list(detail_rows),
+            highlights=list(highlights),
+            insight=AreaCompareInsight(**insight) if insight else None,
+            detail_ready=len(detail_rows) >= 1,
+        )
+        return comparison.model_dump(mode="json", by_alias=True)
+    except Exception:
+        traceback.print_exc()   # 상권 비교가 실패해도 검토 전체는 실패시키지 않는다
+        return None
 
 
 # 검토 결과로 보고서 PDF를 만들어 S3에 올리고, 저장된 S3 경로(key)를 돌려준다.

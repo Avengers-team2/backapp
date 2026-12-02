@@ -6,7 +6,13 @@ from app.enum.report_enum import ReportStatus
 from app.model.report_job_model import ReportJob
 from app.repository.report_export_repository import ReportExportRepository, get_report_export_repository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
+from app.repository.report_analysis_repository import ReportAnalysisRepository, get_report_analysis_repository
+from app.schema.report_compare_schema import AreaComparison
 from app.schema.report_export_schema import (
+    KeyIndicatorDTO,
+    LinkedAnalysisDTO,
+    LinkedAnalysisInputsDTO,
+    LinkedAnalysisSubScoresDTO,
     ReportExportDownloadDTO,
     ReportResultDTO,
     ReportResultFinanceDTO,
@@ -15,7 +21,10 @@ from app.schema.report_export_schema import (
 )
 from app.schema.report_ai_schema import ReportAiResult
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
+from app.service.report_job_service import _region_label
+from app.util.report_area_indicator_util import build_key_indicators
 from app.util.report_pdf_util import ITEM_LABELS
+from app.util.trdar_util import find_trdar
 from app.util.report_score_util import item_score, total_grade
 
 DOWNLOAD_URL_EXPIRES_IN = 3600   # 다운로드 링크 유효 시간(초), s3_service.get_download_url과 동일
@@ -39,8 +48,10 @@ class ReportExportService:
         self,
         report_export_repo: ReportExportRepository,
         report_job_repo: ReportJobRepository,
-        s3_service: S3Service
+        s3_service: S3Service,
+        analysis_repo: ReportAnalysisRepository | None = None
     ):
+        self.analysis_repo = analysis_repo
         self.report_export_repo = report_export_repo
         self.report_job_repo = report_job_repo
         self.s3_service = s3_service
@@ -115,6 +126,18 @@ class ReportExportService:
             except Exception:
                 pass
 
+        # 연결한 상권 분석 (없거나 못 읽으면 null, 결과 화면은 그대로 보여 준다)
+        linked_analysis = await self._get_linked_analysis(job)
+
+        # 검토 때 저장해 둔 상권 비교 (연결 안 했거나 예전 결과면 null)
+        area_comparison = None
+        raw_comparison = export.export_result_json.get("area_comparison")
+        if raw_comparison:
+            try:
+                area_comparison = AreaComparison.model_validate(raw_comparison)
+            except Exception:
+                pass
+
         return ReportResultDTO(
             report_job_id=report_job_id,
             file_name=job.report_job_file_name,
@@ -132,7 +155,63 @@ class ReportExportService:
             pdf_file_name=os.path.basename(export.export_file_path),
             pdf_size=pdf_size,
             original_url=original_url,
+            linked_analysis=linked_analysis,
+            area_comparison=area_comparison,
         )
+
+    # 검토 시작 때 연결한 상권 분석 요약 (연결 안 했으면 None)
+    async def _get_linked_analysis(self, job: ReportJob) -> LinkedAnalysisDTO | None:
+        if job.report_job_analysis_id is None or self.analysis_repo is None:
+            return None
+        try:
+            found = await self.analysis_repo.get_owned(job.report_job_analysis_id, job.user_id)
+            if found is None:
+                return None
+            a, inp = found
+
+            def num(v):
+                return float(v) if v is not None else None
+
+            def hhmm(t):
+                return t.strftime("%H:%M") if t else None
+
+            return LinkedAnalysisDTO(
+                analysis_id=a.analysis_id,
+                input_id=inp.input_id,
+                area_code=inp.input_trdar_cd,
+                area_name=(find_trdar(inp.input_trdar_cd) or {}).get("name"),
+                region=_region_label(inp.input_trdar_cd),
+                industry=inp.input_industry_small,
+                saved_at=a.analysis_created_at,
+                score=num(a.analysis_total_score),
+                grade=a.analysis_grade,
+                sub_scores=LinkedAnalysisSubScoresDTO(
+                    sales=num(a.analysis_sales_score),
+                    competition=num(a.analysis_competition_score),
+                    customer=num(a.analysis_customer_score),
+                    time=num(a.analysis_time_score),
+                    closure=num(a.analysis_closure_score),
+                    stability=num(a.analysis_stability_score),
+                ),
+                predicted_sales=a.analysis_predicted_sales,
+                predict_quarter=a.analysis_predict_quarter,
+                key_indicators=[KeyIndicatorDTO(**i) for i in build_key_indicators(a)],
+                inputs=LinkedAnalysisInputsDTO(
+                    target_ages=inp.input_target_ages,
+                    target_gender=inp.input_target_gender,
+                    opening_time=hhmm(inp.input_opening_time),
+                    closing_time=hhmm(inp.input_closing_time),
+                    operating_days=inp.input_operating_days,
+                    is_franchise=inp.input_is_franchise,
+                    franchise_brand=inp.input_franchise_brand,
+                    store_size=inp.input_store_size,
+                    deposit_budget=inp.input_deposit_budget,
+                    monthly_rent_max=inp.input_monthly_rent_max,
+                    interior_budget_max=inp.input_interior_budget_max,
+                ),
+            )
+        except Exception:
+            return None
 
     # 본인 요청인지, 검토가 끝났는지 확인 (다운로드·결과 조회에서 같이 사용, 안내 문구만 다름)
     async def _get_completed_job(
@@ -158,6 +237,7 @@ class ReportExportService:
 def get_report_export_service(
         report_export_repo: ReportExportRepository = Depends(get_report_export_repository),
         report_job_repo: ReportJobRepository = Depends(get_report_job_repository),
-        s3_service: S3Service = Depends(get_s3_service)
+        s3_service: S3Service = Depends(get_s3_service),
+        analysis_repo: ReportAnalysisRepository = Depends(get_report_analysis_repository)
     ):
-    return ReportExportService(report_export_repo, report_job_repo, s3_service)
+    return ReportExportService(report_export_repo, report_job_repo, s3_service, analysis_repo)

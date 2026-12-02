@@ -29,3 +29,5 @@ class ReportJob(Base):
 
     report_job_status: Mapped[ReportStatus] = mapped_column(Enum(ReportStatus, native_enum=False, length=20), default=ReportStatus.PENDING, nullable=False,)
     report_job_error_message: Mapped[str | None] = mapped_column(Text)
+    # 검토 시작 때 연결한 상권 분석 (연결 안 하면 NULL)
+    report_job_analysis_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("analysis.analysis_id"), nullable=True)

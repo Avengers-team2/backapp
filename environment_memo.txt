@@ -49,6 +49,7 @@ dependencies:
         - pypdf
         - easyocr
         - docx2txt
+        - python-docx
         - reportlab
         - pandas
         - shapely
