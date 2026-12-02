@@ -3,6 +3,8 @@ import tempfile
 
 from langchain_community.document_loaders import Docx2txtLoader, PyPDFLoader
 
+from app.util.report_ocr_util import extract_pdf_text_with_ocr, is_ocr_available
+
 MIN_TEXT_LENGTH = 200   # 이보다 글자가 적으면 스캔 이미지 PDF 등으로 보고 검토하지 않음
 
 
@@ -18,6 +20,10 @@ def extract_report_text(content: bytes, file_type: str) -> str:
 
     try:
         if file_type == "pdf":
+            # easyocr가 있으면 PDF 속 이미지 글자도 읽어서 원래 자리에 넣는다 (없으면 기존처럼 글자만)
+            if is_ocr_available():
+                return extract_pdf_text_with_ocr(tmp_path)
+
             docs = PyPDFLoader(tmp_path).load()
             pages = [
                 f"[p.{doc.metadata.get('page', i) + 1}]\n{doc.page_content.strip()}"
