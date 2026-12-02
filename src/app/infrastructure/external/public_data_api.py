@@ -9,7 +9,7 @@ DB 저장은 하지 않음 → AnnouncementRepository.upsert_announcements 에�
   mss       중소벤처기업부 사업공고                       XML    조건 필드 없음, 최신순
   bizinfo   기업마당 지원사업공고 (중기부·지자체 통합)     JSON   분야·대상·해시태그(지역) 있음
 """
-
+import asyncio
 import logging
 import xml.etree.ElementTree as ET
 from datetime import date
@@ -136,7 +136,7 @@ def _normalize_kstartup(i: dict) -> Row:
 # ---------------------------------------------------------------------------
 # 중소벤처기업부
 # ---------------------------------------------------------------------------
-async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 30) -> list[Row]:
+async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 5) -> list[Row]:
     """
     최신순으로 받다가, 한 페이지의 마감일 있는 공고가 전부 마감이면 중단.
     접수 기간이 없는 글(결과 발표·안내 등)은 매칭 대상이 아니므로 제외.
@@ -154,8 +154,6 @@ async def fetch_mss(client: httpx.AsyncClient, max_pages: int = 30) -> list[Row]
         page_rows = [_normalize_mss(i) for i in items]
         dated = [r for r in page_rows if r["end_date"]]
         rows.extend(r for r in dated if not _is_ended(r, today))
-        if dated and all(_is_ended(r, today) for r in dated):
-            break
     return rows
 
 
@@ -287,11 +285,15 @@ async def collect_all(sources: list[str] | None = None) -> dict[str, list[Row]]:
         raise CollectError("DATA_GO_KR_API_KEY 가 backapp/.env 에 없습니다.")
 
     results: dict[str, list[Row]] = {}
+    names = sources or list(COLLECTORS)
     async with httpx.AsyncClient(timeout=60) as client:
-        for name in sources or list(COLLECTORS):
-            try:
-                results[name] = await COLLECTORS[name](client)
-                log.info("[%s] %d건 수집", name, len(results[name]))
-            except (CollectError, httpx.HTTPError) as e:
-                log.error("[%s] 수집 실패: %s", name, e)
+        outcomes = await asyncio.gather(*(COLLECTORS[name](client) for name in names), return_exceptions=True)
+    for name, outcome in zip(names, outcomes):
+        if isinstance(outcome, (CollectError, httpx.HTTPError)):
+            log.error("[%s] 수집 실패: %s", name, outcome)
+        elif isinstance(outcome, BaseException):
+            raise outcome
+        else:
+            results[name] = outcome
+            log.info("[%s] %d건 수집", name, len(outcome))
     return results
