@@ -1,0 +1,245 @@
+import logging
+import re
+import sys
+from dataclasses import dataclass, field
+
+from app.util.trdar_util import load_trdar_list
+
+
+# uvicorn은 자기 로거만 설정하므로, 앱 로거의 INFO는 기본(root=WARNING)으로는 터미널에 안 보인다.
+# 이 로거에만 핸들러를 붙여 uvicorn 터미널(stderr)에 INFO가 나오게 한다. (여러 번 불려도 한 번만 붙음)
+def ensure_log_output(logger: logging.Logger) -> logging.Logger:
+    if not any(getattr(h, "_report_handler", False) for h in logger.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler._report_handler = True
+        handler.setFormatter(logging.Formatter("%(levelname)s:     [%(name)s] %(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False   # root에도 핸들러가 있을 때 두 번 찍히지 않게
+    return logger
+
+
+log = ensure_log_output(logging.getLogger(__name__))
+
+UNKNOWN = "확인 불가"
+
+# "○○구 ○○동" / "○○구" / "○○동" 패턴
+REGION_RE = re.compile(r"(?:([가-힣]{1,5}구)\s*)?([가-힣]+\d*동)|([가-힣]{1,5}구)")
+
+
+def _squash(text: str) -> str:
+    return "".join(text.split())
+
+
+# 상권 CSV에 있는 구·동 이름 (파일이 없으면 빈 집합 → 정규식 결과를 그대로 사용)
+def _known_names() -> tuple[set[str], set[str]]:
+    areas = load_trdar_list()
+    return {a["gu"] for a in areas if a["gu"]}, {a["dong"] for a in areas if a["dong"]}
+
+
+# "연구", "활동"처럼 구·동으로 끝나는 일반 단어를 걸러내고, 앞에 글자가 붙은 경우("서울시마포구")도 잘라 낸다.
+# 동은 숫자를 무시하고 비교한다 (CSV의 "망원1동" ↔ 기획서의 "망원동"). 돌려주는 값은 기획서에 적힌 그대로.
+def _resolve(token: str | None, known: set[str]) -> str | None:
+    if not token:
+        return None
+    if not known:
+        return token
+    found = []
+    for k in known:
+        base = re.sub(r"\d+", "", k)
+        if len(base) < 2:
+            continue
+        m = re.search(re.escape(base[:-1]) + r"\d*" + re.escape(base[-1]) + r"$", token)
+        if m:
+            found.append(m.group(0))
+    return max(found, key=len) if found else None
+
+
+# 기획서에서 가장 먼저 나오는 지역 → "마포구 망원동" / "마포구" / "망원동" (없으면 None)
+def find_plan_region(text: str) -> str | None:
+    gus, dongs = _known_names()
+    for m in REGION_RE.finditer(text):
+        gu = _resolve(m.group(1) or m.group(3), gus)
+        dong = _resolve(m.group(2), dongs)
+        if dong is None and gu and m.group(1) and m.group(2):
+            dong = m.group(2)   # "마포구 망원동"처럼 구 바로 뒤에 붙은 동은 CSV에 없어도(예: 망원1동) 인정
+        if gu or dong:
+            return " ".join(p for p in (gu, dong) if p)
+    return None
+
+
+# 상권 분석 업종 분류(industry_map_util)에 없을 수 있는 자주 쓰는 업종
+COMMON_INDUSTRIES = [
+    "커피 전문점", "스터디 카페", "스터디카페", "카페", "베이커리", "제과점", "음식점", "편의점",
+    "독서실", "치킨", "분식", "주점", "미용실", "세탁소", "헬스장", "학원",
+]
+
+# 업종 분류 묶음: 같은 묶음의 이름은 "같은 분류"로 본다. (상권 분석 쪽 분류표는 코드뿐이라 이름 묶음은 여기서 관리)
+# "스터디 카페"처럼 "카페"를 품은 이름이 있어서, 비교할 때는 긴 이름부터 본다.
+INDUSTRY_GROUPS: dict[str, list[str]] = {
+    "카페": ["카페", "커피 전문점", "커피숍", "커피", "디저트 카페"],
+    "스터디 카페": ["스터디 카페", "스터디카페", "독서실"],
+    "베이커리": ["베이커리", "제과점", "빵집"],
+}
+_GROUP_MEMBERS = sorted(
+    ((_squash(m), key) for key, members in INDUSTRY_GROUPS.items() for m in members),
+    key=lambda t: len(t[0]), reverse=True,
+)
+
+
+# 업종 이름 → 분류 키. 묶음에 없으면 상권 분석 업종 코드(있으면) → 이름 그대로.
+def industry_class(name: str, code: str | None = None) -> str:
+    sq = _squash(name)
+    for member, key in _GROUP_MEMBERS:   # 긴 이름 먼저
+        if sq == member:
+            return f"분류:{key}"
+    for member, key in _GROUP_MEMBERS:
+        if member in sq:
+            return f"분류:{key}"
+    if code is None:
+        try:
+            from app.util.industry_map_util import _MAP   # 읽기 전용 재사용
+            code = next((c for k, c in _MAP.items() if k[2] and _squash(k[2]) == sq), None)
+        except Exception:
+            code = None
+    return f"코드:{code}" if code else f"이름:{sq}"
+
+
+# 기획서가 업종을 밝힐 때 쓰는 말 (이 말이 든 줄을 먼저 본다)
+INDUSTRY_LABELS = ["창업 아이템", "사업 분야", "업종", "아이템", "업태"]
+HEAD_CHARS = 1000   # 업종 문장을 못 찾았을 때 보는 기획서 앞부분 글자 수
+
+
+# 업종 후보 이름: 상권 분석 업종 분류(매핑 파일) + 자주 쓰는 업종 + 이번 분석의 업종. 긴 이름이 먼저 비교되도록 정렬.
+def _industry_names(extra: str = "") -> list[str]:
+    names = set(COMMON_INDUSTRIES) | {m for ms in INDUSTRY_GROUPS.values() for m in ms}
+    if extra:
+        names.add(extra)
+    try:
+        from app.util.industry_map_util import _MAP
+        names |= {name for key in _MAP for name in key[1:] if name}
+    except Exception:
+        pass
+    return sorted(names, key=lambda n: len(_squash(n)), reverse=True)
+
+
+# text에서 가장 앞에 나오는 업종 키워드 (같은 자리에서는 긴 키워드 우선: "스터디 카페" > "카페")
+def _first_industry(text: str, names: list[str]) -> str | None:
+    squashed = _squash(text)
+    best: tuple[int, str] | None = None
+    for name in names:   # 긴 것부터라서 같은 idx면 먼저 잡은 긴 키워드가 유지된다
+        idx = squashed.find(_squash(name))
+        if idx >= 0 and (best is None or idx < best[0]):
+            best = (idx, name)
+    return best[1] if best else None
+
+
+# 기획서 업종: ① "업종/아이템…"을 밝히는 줄 → ② 파일 이름 + 앞 1,000자. (못 찾으면 "확인 불가")
+def find_plan_industry(text: str, analysis_industry: str = "", file_name: str = "") -> str:
+    names = _industry_names(analysis_industry)
+
+    for line in text.splitlines():
+        if any(label in line for label in INDUSTRY_LABELS):
+            found = _first_industry(line, names)
+            if found:
+                log.info("[기획서 업종] 업종 문장에서 발견: %s (문장: %s)", found, line.strip()[:80])
+                return found
+
+    found = _first_industry(f"{file_name}\n{text[:HEAD_CHARS]}", names)
+    if found:
+        log.info("[기획서 업종] 업종 문장 없음 → 파일 이름·앞 %d자에서 발견: %s", HEAD_CHARS, found)
+        return found
+    log.info("[기획서 업종] 찾지 못함")
+    return UNKNOWN
+
+
+def _dong_key(dong: str) -> str:
+    return re.sub(r"\d+", "", _squash(dong))   # 망원1동 ↔ 망원동은 같은 동으로 본다
+
+
+@dataclass
+class AreaJudgment:
+    decision: str                    # "막기" | "안내" | "통과"
+    mismatch: dict | None = None     # 막기일 때만 (409 data, snake_case)
+    notices: list[str] = field(default_factory=list)   # 진행하면서 알릴 문구
+
+
+# 기획서와 연결한 상권 분석을 비교한다.
+#  - 동이 다르거나 업종 분류가 다르면 "막기" (force=True면 막지 않고 진행)
+#  - 세부 상권이 기획서에 없음 / 같은 분류의 다른 업종 이름 / 기획서에서 동·업종을 못 찾음 → 안내 문구를 달고 진행
+def judge_area(
+    text: str,
+    *,
+    analysis_gu: str,
+    analysis_dong: str,
+    analysis_place: str,
+    analysis_industry: str,
+    analysis_industry_code: str | None = None,
+    file_name: str = "",
+    force: bool = False,
+) -> AreaJudgment:
+    analysis_region = " ".join(p for p in (analysis_gu, analysis_dong) if p)
+    analysis_class = industry_class(analysis_industry, analysis_industry_code)
+
+    plan_region = find_plan_region(text)
+    plan_gu = next((t for t in (plan_region or "").split() if t.endswith("구")), "")
+    plan_dong = next((t for t in (plan_region or "").split() if t.endswith("동")), "")
+    plan_industry = find_plan_industry(text, analysis_industry, file_name)
+    plan_class = industry_class(plan_industry) if plan_industry != UNKNOWN else None
+
+    reasons: list[str] = []
+    notices: list[str] = []
+    region_mismatch = industry_mismatch = False
+
+    # ── 지역 (동) ──
+    if not plan_dong:
+        notices.append("기획서에서 지역을 찾지 못해, 연결한 상권 분석 기준으로 검토해요.")
+        reasons.append("기획서에서 동을 찾지 못함")
+    elif _dong_key(plan_dong) != _dong_key(analysis_dong):
+        region_mismatch = True
+        reasons.append(f"동 불일치(기획서={plan_dong}, 분석={analysis_dong})")
+    elif plan_gu and analysis_gu and plan_gu != analysis_gu:
+        region_mismatch = True   # 이름이 같은 다른 구의 동
+        reasons.append(f"구 불일치(기획서={plan_gu}, 분석={analysis_gu})")
+    elif analysis_place and _squash(analysis_place) not in _squash(text):
+        notices.append(f"같은 {analysis_dong}이지만, 기획서와 다른 세부 상권({analysis_place}) 기준으로 검토해요.")
+        reasons.append(f"같은 동, 세부 상권({analysis_place})이 기획서에 없음")
+
+    # ── 업종 (분류) ──
+    if plan_class is None:
+        notices.append("기획서에서 업종을 찾지 못해, 연결한 상권 분석 기준으로 검토해요.")
+        reasons.append("기획서에서 업종을 찾지 못함")
+    elif plan_class != analysis_class:
+        industry_mismatch = True
+        reasons.append(f"업종 분류 불일치(기획서={plan_industry}[{plan_class}], 분석={analysis_industry}[{analysis_class}])")
+    elif _squash(plan_industry) != _squash(analysis_industry):
+        notices.append(
+            f"기획서의 업종({plan_industry})을 연결한 분석의 업종({analysis_industry})과 같은 분류로 보고 검토해요."
+        )
+        reasons.append(f"이름은 다르지만 같은 분류({plan_class})")
+
+    mismatch = None
+    if region_mismatch or industry_mismatch:
+        if force:
+            decision = "통과"
+            reasons.append("force=true라 불일치 판단을 건너뜀")
+        else:
+            decision = "막기"
+            mismatch = {
+                "plan_region": plan_region or UNKNOWN,
+                "plan_industry": plan_industry,
+                "analysis_region": analysis_region,
+                "analysis_industry": analysis_industry,
+                "region_mismatch": region_mismatch,
+                "industry_mismatch": industry_mismatch,
+            }
+            notices = []   # 막을 때는 안내 문구가 필요 없다
+    else:
+        decision = "안내" if notices else "통과"
+
+    log.info(
+        "[상권 판단] 기획서 동=%s 업종=%s / 분석 동=%s 업종=%s 분류=%s / 결과=%s force=%s / 이유: %s",
+        plan_region or UNKNOWN, plan_industry, analysis_region, analysis_industry, analysis_class,
+        decision, force, "; ".join(reasons) or "동·업종 모두 일치",
+    )
+    return AreaJudgment(decision, mismatch, notices)
