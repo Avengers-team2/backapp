@@ -9,6 +9,8 @@ from app.infrastructure.s3 import start_s3_client
 import app.model
 from app.infrastructure.external.franchise_api import preload_brands
 from app.service.support_service import preload_programs
+from app.model.analysis_input import ANALYSIS_INPUT_MIGRATIONS
+from sqlalchemy import text
 
 from app.api import (
     user_api,
@@ -38,6 +40,9 @@ async def lifespan(app: FastAPI):
     # 비동기 연결
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # create_all 은 이미 있는 테이블을 고치지 않으므로, 새 열·길이 변경을 여기서 맞춘다 (여러 번 실행해도 안전)
+        for stmt in ANALYSIS_INPUT_MIGRATIONS:
+            await conn.execute(text(stmt))
         print("PostgreSQL 연결 성공!")
 
     async with start_redis_client(app):
