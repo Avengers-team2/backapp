@@ -52,4 +52,5 @@ dependencies:
         - langchain-community
         - pypdf
         - docx2txt
+        - python-docx
         - reportlab  # 기획서 PDF 생성 (app/util/report_pdf_util.py)
