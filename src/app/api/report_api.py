@@ -1,11 +1,15 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Query, UploadFile, status
+from fastapi.responses import JSONResponse
 
 from app.schema.common_schema import ApiResponseDTO
+from app.schema.report_job_schema import ReportStartRequestDTO
 from app.schema.user_schema import UserClaimDTO
 from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.subscription_dependency import require_subscription
 from app.service.report_export_service import ReportExportService, get_report_export_service
-from app.service.report_job_service import ReportJobService, get_report_job_service, run_report_review
+from app.service.report_job_service import (
+    AreaMismatch, ReportJobService, get_report_job_service, run_report_review
+)
 
 router = APIRouter()
 
@@ -62,10 +66,21 @@ async def get_my_report_jobs(
 async def start_report_job(
     report_job_id: int,
     background_tasks: BackgroundTasks,
+    body: ReportStartRequestDTO | None = Body(None),
     user_claims: UserClaimDTO = Depends(require_subscription),
     report_job_service: ReportJobService = Depends(get_report_job_service)
 ):
-    job = await report_job_service.start(user_claims.user_id, report_job_id)
+    body = body or ReportStartRequestDTO()
+    try:
+        job = await report_job_service.start(user_claims.user_id, report_job_id, body.analysis_id, body.force)
+    except AreaMismatch as e:
+        # HTTPException은 detail로만 나가서 data를 못 실으므로 ApiResponseDTO로 직접 409 응답
+        mismatch = ApiResponseDTO(
+            success=False,
+            message="기획서와 연결한 상권이 달라요",
+            data=e.data.model_dump(by_alias=True)
+        )
+        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=mismatch.model_dump())
     background_tasks.add_task(run_report_review, report_job_id, report_job_service.s3_service)
 
     return ApiResponseDTO(
@@ -174,4 +189,23 @@ async def get_report_result_data(
         success=True,
         message="검토 결과 조회 성공",
         data=result
+    )
+
+
+# 9. 연결할 상권 분석 목록 (검토 시작 전 '상권 분석 연결' 선택용, 최신순)
+@router.get(
+    "/analyses",
+    summary="연결할 상권 분석 목록 조회",
+    response_model=ApiResponseDTO
+)
+async def get_report_analysis_options(
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    report_job_service: ReportJobService = Depends(get_report_job_service)
+):
+    options = await report_job_service.get_analysis_options(user_claims.user_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="상권 분석 목록 조회 성공",
+        data=[o.model_dump(by_alias=True) for o in options]
     )

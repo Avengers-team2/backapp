@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel  # JS 카멜 -> Snake로 변경해서 받기
 
 from app.enum.report_enum import ReportStatus
@@ -34,3 +34,40 @@ class ReportJobResponseDTO(BaseModel):
     report_job_completed_at: datetime | None = None
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, from_attributes=True)
+
+
+
+# 검토 시작(202) 응답: 기존 job 필드 + 안내 문구 (없으면 빈 배열)
+class ReportStartResponseDTO(ReportJobResponseDTO):
+    area_notices: list[str] = Field(default_factory=list)
+
+
+# 검토 시작 요청 (본문은 선택. 상권 분석을 연결할 때만 보낸다)
+class ReportStartRequestDTO(BaseModel):
+    analysis_id: int | None = None
+    force: bool = False
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 연결한 상권 분석 목록 한 줄
+class ReportAnalysisOptionDTO(BaseModel):
+    analysis_id: int
+    region: str
+    industry: str
+    score: float | None = None
+    created_at: datetime | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 409 응답 data (기획서와 연결한 상권이 다를 때)
+class AreaMismatchDTO(BaseModel):
+    plan_region: str
+    plan_industry: str
+    analysis_region: str
+    analysis_industry: str
+    region_mismatch: bool
+    industry_mismatch: bool
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)

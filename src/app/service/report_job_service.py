@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import io
+import logging
 import os
 import traceback
 import unicodedata
@@ -13,18 +14,25 @@ from app.enum.report_enum import ReportStatus
 from app.enum.s3_enum import S3Folder
 from app.infrastructure.postgresql import AsyncSessionLocal
 from app.model.report_job_model import ReportJob
+from app.repository.report_analysis_repository import ReportAnalysisRepository, get_report_analysis_repository
 from app.repository.report_export_repository import ReportExportRepository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
 from app.schema.common_schema import PageResponseDTO
-from app.schema.report_job_schema import ReportJobResponseDTO
+from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
 from app.service.report_ai_service import analyze_report
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
+from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_score_util import apply_finance_cap
 from app.util.report_text_util import extract_report_text, has_enough_text
+from app.util.industry_map_util import to_industry_code
+from app.util.trdar_util import find_trdar
+
+log = ensure_log_output(logging.getLogger(__name__))
 
 ALLOWED_FILE_TYPES = {"pdf", "docx"}        # 기획서 허용 형식 (hwp는 팀 결정 후 추가)
 MAX_FILE_SIZE = 10 * 1024 * 1024            # 10MB (s3_api와 동일)
+ANALYSIS_OPTION_LIMIT = 20                  # 연결할 상권 분석 목록 최대 개수
 DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED}   # 시작 전이거나 실패한 것만 삭제 가능
 
 
@@ -32,8 +40,14 @@ DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED}   # 시작 전�
 # 트랜잭션 관리
 class ReportJobService:
 
-    def __init__(self, report_job_repo: ReportJobRepository, s3_service: S3Service):
+    def __init__(
+        self,
+        report_job_repo: ReportJobRepository,
+        s3_service: S3Service,
+        analysis_repo: ReportAnalysisRepository | None = None,
+    ):
         self.report_job_repo = report_job_repo
+        self.analysis_repo = analysis_repo
         self.s3_service = s3_service
 
     # 1. 기획서 업로드 → S3 저장 → report_job 생성 (status: PENDING)
@@ -73,16 +87,26 @@ class ReportJobService:
         return ReportJobResponseDTO.model_validate(job)
 
     # 2. 검토 시작 (PENDING → FILE_CHECK). 실제 검토는 api에서 백그라운드로 실행
-    async def start(self, user_id: int, report_job_id: int) -> ReportJobResponseDTO:
+    # analysis_id가 있으면 연결한 상권과 기획서의 지역·업종을 비교한다 (force=True면 비교 생략)
+    async def start(
+        self, user_id: int, report_job_id: int, analysis_id: int | None = None, force: bool = False
+    ) -> ReportStartResponseDTO:
         job = await self._get_owned_job(user_id, report_job_id)
 
         if job.report_job_status != ReportStatus.PENDING:
             raise HTTPException(status.HTTP_409_CONFLICT, "이미 시작했거나 끝난 검토입니다.")
 
+        log.info("[검토 시작] job=%s analysis_id=%s force=%s", report_job_id, analysis_id, force)
+        notices: list[str] = []
+        if analysis_id is not None:
+            notices = await self._check_linked_analysis(user_id, job, analysis_id, force)
+
         await self.report_job_repo.update_status(report_job_id, ReportStatus.FILE_CHECK)
 
         job = await self.report_job_repo.get_by_id(report_job_id)
-        return ReportJobResponseDTO.model_validate(job)
+        response = ReportStartResponseDTO.model_validate(job)
+        response.area_notices = notices
+        return response
 
     # 2-1. 다시 검토하기 (FAILED → FILE_CHECK). 오류 화면의 '다시 검토하기' 버튼
     async def retry(self, user_id: int, report_job_id: int) -> ReportJobResponseDTO:
@@ -95,6 +119,50 @@ class ReportJobService:
 
         job = await self.report_job_repo.get_by_id(report_job_id)
         return ReportJobResponseDTO.model_validate(job)
+
+    # 2-2. 연결할 상권 분석 목록 (최신순)
+    async def get_analysis_options(self, user_id: int) -> list[ReportAnalysisOptionDTO]:
+        rows = await self.analysis_repo.list_by_user(user_id, ANALYSIS_OPTION_LIMIT)
+        return [
+            ReportAnalysisOptionDTO(
+                analysis_id=analysis.analysis_id,
+                region=_region_label(inp.input_trdar_cd, with_place=True),
+                industry=inp.input_industry_small,
+                score=float(analysis.analysis_total_score) if analysis.analysis_total_score is not None else None,
+                created_at=analysis.analysis_created_at,
+            )
+            for analysis, inp in rows
+        ]
+
+    # 연결한 상권 분석이 본인 것인지 확인하고 기획서와 비교한다.
+    # 막아야 하면 AreaMismatch, 아니면 화면에 알릴 안내 문구 목록을 돌려준다. (force면 막기 판단만 건너뜀)
+    async def _check_linked_analysis(self, user_id: int, job: ReportJob, analysis_id: int, force: bool) -> list[str]:
+        found = await self.analysis_repo.get_owned(analysis_id, user_id)
+        if found is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "상권 분석을 찾을 수 없습니다.")
+
+        _, inp = found
+        area = find_trdar(inp.input_trdar_cd)
+
+        obj = await self.s3_service.s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=job.report_job_file_path)
+        content = await obj["Body"].read()
+        text = await asyncio.to_thread(extract_report_text, content, job.report_job_file_type)
+
+        judgment = judge_area(
+            text,
+            analysis_gu=area["gu"] if area else "",
+            analysis_dong=area["dong"] if area else "",
+            analysis_place=area["name"] if area else "",
+            analysis_industry=inp.input_industry_small,
+            analysis_industry_code=to_industry_code(
+                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
+            ),
+            file_name=job.report_job_file_name,
+            force=force,
+        )
+        if judgment.mismatch:
+            raise AreaMismatch(AreaMismatchDTO(**judgment.mismatch))
+        return judgment.notices
 
     # 3. 검토 상태 조회 (진행 모달이 2~3초마다 호출)
     async def get_job(self, user_id: int, report_job_id: int) -> ReportJobResponseDTO:
@@ -211,6 +279,21 @@ async def save_report_pdf(s3_service: S3Service, result, source_file_name: str) 
     return export_key
 
 
+# 상권 코드 → "강남구 신사동" (with_place면 "강남구 신사동 · 신사역 이면 골목")
+def _region_label(trdar_cd: str, with_place: bool = False) -> str:
+    area = find_trdar(trdar_cd)
+    if area is None:
+        return trdar_cd
+    label = " ".join(p for p in (area["gu"], area["dong"]) if p)
+    return f"{label} · {area['name']}" if with_place else label
+
+
+# 기획서와 연결한 상권이 다를 때 (api에서 409 + data로 변환)
+class AreaMismatch(Exception):
+    def __init__(self, data: AreaMismatchDTO):
+        self.data = data
+
+
 # 화면에 그대로 보여 줄 실패 사유가 있는 경우
 class ReviewFailed(Exception):
     pass
@@ -255,6 +338,7 @@ def failure_message(e: Exception) -> str:
 # 레포지토리 주입 팩토리 함수
 def get_report_job_service(
         report_job_repo: ReportJobRepository = Depends(get_report_job_repository),
-        s3_service: S3Service = Depends(get_s3_service)
+        s3_service: S3Service = Depends(get_s3_service),
+        analysis_repo: ReportAnalysisRepository = Depends(get_report_analysis_repository)
     ):
-    return ReportJobService(report_job_repo, s3_service)
+    return ReportJobService(report_job_repo, s3_service, analysis_repo)
