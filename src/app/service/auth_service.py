@@ -108,10 +108,11 @@ class AuthService:
             login_request_dto.user_provider
         )
 
+        # 가입 안 된 이메일이어도 비밀번호 틀림과 같은 응답 (어떤 이메일이 가입됐는지 알 수 없게)
         if not user_in_db:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="회원이 존재하지 않습니다."
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="아이디 또는 비밀번호가 일치하지 않습니다."
             )
 
         # 2. 비밀번호 검증(단방향 검사)
