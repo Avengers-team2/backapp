@@ -10,7 +10,7 @@ from app.schema.subscription_schema import SubscriptionResponseDTO
 from app.schema.payment_schema import PaymentResponseDTO
 
 
-SUBSCRIPTION_PRICE = Decimal("9900")   # 임시 금액 (정해지면 이 줄만 수정)
+SUBSCRIPTION_PRICE = Decimal("4990")   # 임시 금액 (정해지면 이 줄만 수정)
 SUBSCRIPTION_DAYS = 30                 # 한 번 결제 시 이용 기간
 FAKE_PAYMENT_METHOD = "FAKE_CARD"
 
