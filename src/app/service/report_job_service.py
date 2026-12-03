@@ -36,7 +36,8 @@ ALLOWED_FILE_TYPES = {"pdf", "docx", "png", "jpg", "jpeg"}   # 기획서 허용 
 IMAGE_FILE_TYPES = {"png", "jpg", "jpeg"}
 MAX_FILE_SIZE = 10 * 1024 * 1024            # 10MB (s3_api와 동일)
 ANALYSIS_OPTION_LIMIT = 20                  # 연결할 상권 분석 목록 최대 개수
-DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED}   # 시작 전이거나 실패한 것만 삭제 가능
+# 시작 전·실패·완료된 것만 삭제 가능 (진행 중인 검토는 백그라운드 작업이 돌고 있어서 막는다)
+DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED, ReportStatus.COMPLETED}
 
 
 # 예외처리
@@ -189,13 +190,17 @@ class ReportJobService:
         job = await self._get_owned_job(user_id, report_job_id)
 
         if job.report_job_status not in DELETABLE_STATUSES:
-            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중이거나 끝난 요청은 삭제할 수 없습니다.")
+            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중인 요청은 삭제할 수 없습니다.")
 
-        try:
-            await self.s3_service.delete_file(job.report_job_file_path)
-        except Exception:
-            pass   # S3에 파일이 없어도 DB 기록은 지운다.
+        # 원본 기획서 + 검토 보고서 PDF 파일을 S3에서 지운다 (완료된 검토는 보고서가 있음)
+        file_paths = [job.report_job_file_path] + await self.report_job_repo.get_export_paths(report_job_id)
+        for path in file_paths:
+            try:
+                await self.s3_service.delete_file(path)
+            except Exception:
+                pass   # S3에 파일이 없어도 DB 기록은 지운다.
 
+        # 검토 결과(report_export) → 검토 요청(report_job) 순서로 완전 삭제
         await self.report_job_repo.delete_job(report_job_id)
 
     # 본인 요청인지 확인
