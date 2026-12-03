@@ -37,7 +37,10 @@ def split_text(text: str) -> list[str]:
 
 MIN_PDF_ITEM_LEN = 5  # PDF 의 불릿·표 행은 이 글자 수 미만이면 제외
 # "1. 사업 개요", "3-1. 목표 고객" 같은 번호 제목 (짧은 줄만, 문장은 제외)
-HEADING_PATTERN = re.compile(r"^\d+(?:-\d+)*[.)]\s*\S.{0,38}$")
+# + 이미지 OCR이 번호 뒤 마침표를 못 읽은 "2 시장 분석" (숫자 1~2자리 + 공백 + 한글만 짧게)
+HEADING_PATTERN = re.compile(r"^\d+(?:-\d+)*[.)]\s*\S.{0,38}$|^\d{1,2}\s+[가-힣][가-힣\s·/]{1,15}$")
+# 숫자+단위가 있는 줄은 짧아도 내용이 있는 줄로 본다 (OCR이 앞의 "-" 불릿을 못 읽은 "월 비용 3,400만원" 등)
+NUM_UNIT_PATTERN = re.compile(r"\d[\d,]*(?:\.\d+)?\s*(?:만\s*원|천\s*원|원|억|%|개월|명|일|평|석|개)")
 # 표 머리글 줄: "항목 내용", "구분 금액" 처럼 짧고 첫 낱말이 열 이름인 줄
 TABLE_HEADER_PATTERN = re.compile(r"^(항목|구분|품목|분류|내용|단계|기간)\s+\S+(\s+\S+)?$")
 FULL_LINE_RATIO = 0.75  # 이 비율 이상 긴 줄은 "줄바꿈으로 잘린 줄"로 본다
@@ -62,7 +65,8 @@ def split_pdf_text(text: str) -> list[tuple[str, str]]:
 
     def flush() -> None:
         nonlocal current, cur_kind
-        min_len = MIN_PDF_ITEM_LEN if cur_kind == "bullet" else MIN_TEXT_LEN
+        short_ok = cur_kind == "bullet" or NUM_UNIT_PATTERN.search(current)
+        min_len = MIN_PDF_ITEM_LEN if short_ok else MIN_TEXT_LEN
         if current and len(current) >= min_len:
             result.append((section, current))
         current, cur_kind = "", ""
@@ -99,7 +103,8 @@ def split_pdf_text(text: str) -> list[tuple[str, str]]:
         else:
             flush()
             current, cur_kind = line, "prose"
-        prev_full = len(line) >= full_len and not line.endswith(("다.", "."))
+        # 괄호로 닫힌 줄 "(재료비 1,500 / 인건비 1,200)"은 완결된 줄이라 다음 줄을 이어 붙이지 않는다
+        prev_full = len(line) >= full_len and not line.endswith(("다.", ".", ")"))
     flush()
     return result
 
