@@ -22,6 +22,7 @@ from app.schema.report_export_schema import (
 from app.schema.report_ai_schema import ReportAiResult
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.service.report_job_service import IMAGE_FILE_TYPES, _region_label
+from app.util.report_analysis_util import analysis_score, industry_name
 from app.util.report_area_indicator_util import build_key_indicators
 from app.util.report_pdf_util import ITEM_LABELS
 from app.util.trdar_util import find_trdar
@@ -187,9 +188,10 @@ class ReportExportService:
                 area_code=inp.input_trdar_cd,
                 area_name=(find_trdar(inp.input_trdar_cd) or {}).get("name"),
                 region=_region_label(inp.input_trdar_cd),
-                industry=inp.input_industry_small,
+                industry=industry_name(inp.input_industry_small),
+                industry_code=inp.input_industry_small,
                 saved_at=a.analysis_created_at,
-                score=num(a.analysis_total_score),
+                score=analysis_score(a),
                 grade=a.analysis_grade,
                 sub_scores=LinkedAnalysisSubScoresDTO(
                     sales=num(a.analysis_sales_score),
