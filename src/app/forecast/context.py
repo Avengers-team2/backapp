@@ -6,7 +6,7 @@
 
 데이터는 분기 하나뿐이라 처음 한 번만 읽어서 메모리에 둔다.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace, field
 from functools import lru_cache
 
 from app.forecast import industry_group
@@ -46,6 +46,8 @@ class AreaGroupContext:
     seoul_operate_months: float | None
     seoul_close_months: float | None
     traffic: dict[str, float | None]  # 시간대별 유동인구: 새벽 / 오전 / 오후 / 저녁
+    sales_per_store: float | None = None  # 점포 한 곳당 당월 매출 (업종 묶음 합계 매출 / 점포 수)
+    sales_total: float | None = None      # 업종 묶음 실제 분기 매출 합계 (기준 분기, 주변 평균 비교용)
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,13 @@ def build_context(rows: list[dict], rights_rows: list[dict]) -> ContextData:
             traffic={"새벽": first.get("traffic_dawn"), "오전": first.get("traffic_morning"),
                      "오후": first.get("traffic_afternoon"), "저녁": first.get("traffic_evening")},
         )
+        sales_values = [(r.get("profile") or {}).get("매출") for r in items]
+        sales_total = sum(v for v in sales_values if v is not None)
+        has_sales = any(v is not None for v in sales_values)
+        by_area_group[(trdar, group)] = replace(
+            by_area_group[(trdar, group)],
+            sales_per_store=(sales_total / stores) if has_sales and stores > 0 else None,
+            sales_total=sales_total if has_sales else None)
         dong = first["dong_code"]
         if dong is not None:
             dong_totals[(dong, group)] = dong_totals.get((dong, group), 0) + stores
@@ -103,6 +112,7 @@ def build_context(rows: list[dict], rights_rows: list[dict]) -> ContextData:
     rows_by_area: dict[str, list[dict]] = {}
     rows_by_industry: dict[str, list[dict]] = {}
     for r in rows:
+        r = dict(r, sales=(r.get("profile") or {}).get("매출"))  # 소분류 매출 (점포당 매출 계산용)
         rows_by_area.setdefault(r["trdar_cd"], []).append(r)
         rows_by_industry.setdefault(r["industry_code"], []).append(r)
     return ContextData(by_area_group, dong_totals, rights, rows_by_area, rows_by_industry)
@@ -143,13 +153,10 @@ def load_context() -> ContextData:
 
 @lru_cache(maxsize=1)
 def load_model_features() -> dict[tuple[str, str, str], dict[str, float]]:
-    """모델 입력 상권 특성 6개: (기준 분기, 상권 코드, 업종 묶음) -> 값. area_industry_stat 표에서 묶음 단위로 합친다."""
-    from collections import defaultdict
-    from types import SimpleNamespace
-
+    """모델 입력 상권 특성 6개: (기준 분기, 상권 코드, 소분류 코드) -> 값. area_industry_stat 행 그대로 쓴다."""
     from sqlalchemy import create_engine, select
 
-    from app.forecast.model_input import area_features
+    from app.forecast.model_input import area_features_from_row
     from app.infrastructure.postgresql import POSTGRESQL_DATABASE_URL
     from app.model.area_industry_stat_model import AreaIndustryStat
 
@@ -160,19 +167,14 @@ def load_model_features() -> dict[tuple[str, str, str], dict[str, float]]:
     finally:
         engine.dispose()
 
-    grouped: dict[tuple[str, str, str], list] = defaultdict(list)
-    for r in rows:
-        group = industry_group.group_of(r["industry_code"])
-        if group is None:
-            continue
-        grouped[(r["base_quarter"], r["trdar_cd"], group)].append(SimpleNamespace(
-            store_count=r["store_count"], open_store_count=r["open_store_count"],
-            close_store_count=r["close_store_count"], floating_population=float(r["floating_population"]),
-            rent=r["rent"], area_m2=r["area_m2"],
-        ))
     result = {}
-    for key, items in grouped.items():
-        feats = area_features(items)
+    for r in rows:
+        feats = area_features_from_row({
+            "store_count": r["store_count"], "open_store_count": r["open_store_count"],
+            "close_store_count": r["close_store_count"], "floating_population": float(r["floating_population"]),
+            "rent": r["rent"], "area_m2": r["area_m2"],
+        })
         if feats is not None:
+            key = (str(r["base_quarter"]).strip(), str(r["trdar_cd"]).strip(), r["industry_code"])
             result[key] = feats
     return result

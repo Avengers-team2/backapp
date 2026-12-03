@@ -3,7 +3,7 @@
 흐름
 1) 입력 조건을 정리한다 (빈 선택 = 전체, 상관없음 = 남성·여성 / 청년·중년·장년 모두)
 2) 업종 소분류 -> 업종 묶음
-3) 내 상권의 선택 조합 예측_매출_보정을 모두 더한다 -> 예측 매출 합계
+3) 내 상권의 선택 조합 예측_매출을 모두 더하고, 합계가 0 미만이면 0으로 한다 -> 예측 매출 합계
 4) 같은 행정동·같은 업종 묶음의 다른 상권들 각각의 같은 조건 합계를 구해 평균 -> 주변 평균 (없으면 None)
 5) 점수 (기준 미정이라 None)
 """
@@ -112,41 +112,78 @@ def previous_quarter_label(q: str) -> str:
     return f"{code[:4]}년 {code[4]}분기"
 
 
-def run_forecast(repo: PredictionRepository, data: ForecastInput, cond: Condition, ctx=None,
-                 model=None) -> dict:
-    """model=(booster, 상권 특성 사전)을 주면 모델로 직접 계산한다. 없으면 예측표 값을 더한다."""
-    """예측 결과 (응답 형식 그대로). 데이터가 없으면 '데이터 없음'으로 돌려준다 (추정하지 않는다)."""
-    group = industry_group.group_of(data.industry_code)
-    if group is None:
-        raise UnknownIndustry(f"지원하지 않는 업종 소분류 코드입니다: {data.industry_code}")
+
+def run_forecast(data: ForecastInput, cond: Condition, ctx=None, model=None) -> dict:
+    """예측 결과 (응답 형식 그대로). 모델(최종모델2)로 소분류별 예측 표를 만들어 계산한다.
+    데이터가 없으면 '데이터 없음'으로 돌려준다 (추정하지 않는다)."""
+    from app.forecast.actual import condition_actual, neighbor_condition_avg
+    from app.forecast.context import load_model_features
+    from app.forecast.live_db import ensure_live_db
+    from app.forecast.repository import SqlitePredictionRepository
+
+    industry = data.industry_code
+    group = industry_group.group_of(industry)
+    if group is None or model is None or industry not in model.categories:
+        raise UnknownIndustry(f"지원하지 않는 업종 소분류 코드입니다: {industry}")
+
+    features = load_model_features()
+    if not features:
+        raise FileNotFoundError("상권 특성 데이터(area_industry_stat)가 없습니다.")
+    path = ensure_live_db(industry, model, features, ctx)
+    repo = SqlitePredictionRepository(path)
 
     quarter = repo.quarter()
     labels = (quarter_label(quarter), previous_quarter_label(quarter)) if quarter else (None, None)
 
-    if not repo.area_group_exists(data.trdar_cd, group):
-        return _response("데이터 없음", data.trdar_cd, group, labels, None, None, 0, None, None)
+    if not repo.area_group_exists(data.trdar_cd, industry):
+        # 이 상권에 데이터가 없으면 예측과 점수는 내지 않고, 서울 전체 같은 업종의 평균 매출만 보여 준다
+        from app.forecast.actual import seoul_average
+        from app.util.industry_map_util import label_by_code
+        result = _response("데이터 없음", data.trdar_cd, group, labels, None, None, 0, None, None)
+        avg, n = seoul_average(ctx, industry, cond)
+        up = label_by_code(industry) or industry
+        result["서울_평균_매출"] = None if avg is None else {
+            "금액": avg, "상권_수": n,
+            "설명": f"이 상권은 데이터가 없어 서울 전체 같은 업종({up}) 상권 {n}곳의 기준 분기(최근 3개월) 실제 매출 평균을 보여 줍니다 (선택 조건 기준)",
+        }
+        return result
 
-    if model is None:
-        total, count = repo.area_sum(data.trdar_cd, group, cond)
-    else:
-        from app.forecast.model_input import predict_group_sum
-        booster, features = model
-        feats = features.get((previous_quarter_code(quarter), str(data.trdar_cd), group))
-        if feats is None:
-            return _response("데이터 없음", data.trdar_cd, group, labels, None, None, 0, None, None)
-        total, count = predict_group_sum(booster, group, feats, cond)
+    total, count = repo.area_sum(data.trdar_cd, industry, cond)
+    total = max(total, 0.0)
 
-    neighbor_avg = None
-    dong = repo.dong_of(data.trdar_cd, group)
-    if dong is not None:
-        neighbors = repo.neighbor_sums(dong, group, data.trdar_cd, cond)
-        if neighbors:
-            neighbor_avg = int(round(sum(neighbors) / len(neighbors)))
+    neighbor_avg, neighbor_basis = neighbor_condition_avg(ctx, data.trdar_cd, industry, cond)
 
-    items = evaluate_items(repo, data.trdar_cd, group, cond, ctx=ctx, budget_max=data.budget_max,
-                           store_size=data.store_size, neighbor_avg=neighbor_avg)
+    items = evaluate_items(repo, data.trdar_cd, industry, group, cond, ctx=ctx, budget_max=data.budget_max,
+                           store_size=data.store_size, neighbor_avg=neighbor_avg,
+                           neighbor_basis=neighbor_basis)
     score = total_score(items=items)
-    return _response("정상", data.trdar_cd, group, labels, int(round(total)), neighbor_avg, count, score, items)
+    result = _response("정상", data.trdar_cd, group, labels, int(round(total)), neighbor_avg, count, score, items)
+    own_actual = condition_actual(data.trdar_cd, industry, cond)
+    result["기준_분기_실제_매출"] = int(round(own_actual)) if own_actual is not None else None
+    from app.util.industry_map_util import label_by_code
+    up = label_by_code(industry) or industry
+    result["예측_매출_설명"] = f"이 상권에서 사용자가 고른 업종({up})이 다음 3개월에 벌 것으로 모델이 예측한 값 (선택 조건 기준)"
+    result["기준_분기_실제_매출_설명"] = f"이 상권에서 같은 업종({up})이 기준 분기(최근 3개월)에 실제로 번 값 (선택 조건 기준)"
+
+    # 서울 전체 같은 업종 상권 중 이 상권의 순위 (실제 매출, 같은 조건 기준). 주변 평균 대신 보여준다.
+    seoul_vals = {}
+    for r in (ctx.rows_by_industry.get(industry, []) if ctx is not None else []):
+        v = condition_actual(str(r["trdar_cd"]), industry, cond)
+        if v is not None:
+            seoul_vals[str(r["trdar_cd"])] = v
+    if own_actual is not None and str(data.trdar_cd) in seoul_vals:
+        n = len(seoul_vals)
+        rank = 1 + sum(1 for x in seoul_vals.values() if x > own_actual)
+        top = rank / n * 100
+        result["서울_상위"] = {
+            "순위": rank, "전체": n, "상위_퍼센트": round(top, 1),
+            "설명": f"서울 전체 같은 업종({up}) 상권 {n}곳 중 {rank}위 (상위 {top:.1f}%), 실제 매출 기준",
+        }
+    else:
+        result["서울_상위"] = None
+    result["주변_평균"] = None  # 화면에서 빼기로 함 (점수 감점 계산에는 내부적으로 그대로 쓴다)
+    result.pop("주변_평균_설명", None)
+    return result
 
 
 def _response(status, trdar_cd, group, labels, predicted, neighbor_avg, count, score, items) -> dict:

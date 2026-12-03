@@ -38,7 +38,7 @@ class PredictionRepository(ABC):
 
     @abstractmethod
     def area_sum(self, trdar_cd: int, group: str, cond: Condition) -> tuple[float, int]:
-        """선택 조건 조합들의 예측_매출_보정 합계와 조합 수"""
+        """선택 조건 조합들의 예측_매출 합계(0 미만이면 0)와 조합 수"""
 
     @abstractmethod
     def dong_of(self, trdar_cd: int, group: str) -> str | None:
@@ -120,7 +120,7 @@ class SqlitePredictionRepository(PredictionRepository):
         where, params = self._where(cond)
         with self._connect() as conn:
             total, count = conn.execute(
-                f"SELECT COALESCE(SUM(예측_매출_보정), 0), COUNT(*) FROM {config.PREDICTION_TABLE} "
+                f"SELECT COALESCE(MAX(0, SUM(예측_매출)), 0), COUNT(*) FROM {config.PREDICTION_TABLE} "
                 f"WHERE 상권_코드 = ? AND 업종_묶음 = ? AND {where}",
                 [trdar_cd, group, *params],
             ).fetchone()
@@ -139,7 +139,7 @@ class SqlitePredictionRepository(PredictionRepository):
         where, params = self._where(cond)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT SUM(예측_매출_보정) FROM {config.PREDICTION_TABLE} "
+                f"SELECT MAX(0, SUM(예측_매출)) FROM {config.PREDICTION_TABLE} "
                 f"WHERE 행정동_코드 = ? AND 업종_묶음 = ? AND 상권_코드 != ? AND {where} "
                 f"GROUP BY 상권_코드",
                 [dong, group, exclude_trdar, *params],
@@ -165,7 +165,7 @@ class SqlitePredictionRepository(PredictionRepository):
         where, params = self._where(cond)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT 상권_코드, SUM(예측_매출_보정) FROM {config.PREDICTION_TABLE} "
+                f"SELECT 상권_코드, MAX(0, SUM(예측_매출)) FROM {config.PREDICTION_TABLE} "
                 f"WHERE 업종_묶음 = ? AND {where} GROUP BY 상권_코드",
                 [group, *params],
             ).fetchall()
@@ -185,7 +185,7 @@ class SqlitePredictionRepository(PredictionRepository):
             raise ValueError(column)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {column}, SUM(예측_매출_보정) FROM {config.PREDICTION_TABLE} "
+                f"SELECT {column}, MAX(0, SUM(예측_매출)) FROM {config.PREDICTION_TABLE} "
                 f"WHERE 업종_묶음 = ? GROUP BY {column}",
                 (group,),
             ).fetchall()
@@ -199,7 +199,7 @@ class SqlitePredictionRepository(PredictionRepository):
             raise ValueError(column)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT {column}, SUM(예측_매출_보정) FROM {config.PREDICTION_TABLE} "
+                f"SELECT {column}, MAX(0, SUM(예측_매출)) FROM {config.PREDICTION_TABLE} "
                 f"WHERE 상권_코드 = ? AND 업종_묶음 = ? GROUP BY {column}",
                 (trdar_cd, group),
             ).fetchall()
@@ -212,7 +212,7 @@ class SqlitePredictionRepository(PredictionRepository):
         """상권별 (조건에 맞는 합계 / 전체 합계). CASE 식의 ? 값을 앞에, 업종 묶음 값을 뒤에 넣는다."""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT 상권_코드, SUM(CASE WHEN {cond_sql} THEN 예측_매출_보정 ELSE 0 END), SUM(예측_매출_보정) "
+                f"SELECT 상권_코드, MAX(0, SUM(CASE WHEN {cond_sql} THEN 예측_매출 ELSE 0 END)), MAX(0, SUM(예측_매출)) "
                 f"FROM {config.PREDICTION_TABLE} WHERE 업종_묶음 = ? GROUP BY 상권_코드",
                 [*params, group],
             ).fetchall()

@@ -52,7 +52,7 @@ def _top_percent(values: dict, me) -> float:
 
 
 def sales_potential(repo: PredictionRepository, trdar: int, group: str, cond: Condition,
-                    neighbor_avg: int | None = None) -> dict:
+                    neighbor_avg: int | None = None, neighbor_basis: str | None = None) -> dict:
     sums = repo.group_area_sums(group, cond)
     if trdar not in sums:
         return _item("매출 잠재력", None, None, "이 상권의 예측 데이터가 없습니다.")
@@ -64,7 +64,8 @@ def sales_potential(repo: PredictionRepository, trdar: int, group: str, cond: Co
     else:
         diff = (mine / neighbor_avg - 1) * 100
         direction = "높음" if diff >= 0 else "낮음"
-        compare = f"주변 같은 업종 상권 평균 {_won(neighbor_avg)} 대비 {abs(diff):.0f}% {direction}"
+        compare = (f"주변 같은 업종 상권 실제 분기 매출 평균 {_won(neighbor_avg)}"
+                   f"({neighbor_basis or '주변'}) 대비 {abs(diff):.0f}% {direction}")
     basis = (f"같은 업종 상권 {n}곳 중 상위 {top:.1f}%. "
              f"이 상권 예측 매출 {_won(mine)}, {compare}")
     return _item("매출 잠재력", _percentile_below(sums, trdar), basis)
@@ -161,13 +162,36 @@ def time_fit(ctx: ContextData | None, trdar: int, group: str, cond: Condition) -
              f"{_percentile_below(values, key):.1f}%보다 많음")
     return _item(name, _percentile_below(values, key), basis)
 
+# 업종별 설비 추가 금액 (원). 데이터 없음 → 전부 0원. 팀에서 금액이 오면 여기만 채운다.
+EQUIPMENT_EXTRA_WON: dict[str, int] = {}
+OPERATING_MONTHS = 3  # 초기 운영 자금 = 월 임대료 × 3개월 (임시)
+# 예산 ÷ 필요 자금 → 점수: 0.7 이하 0점, 1.0 70점 (딱 맞음), 1.3 이상 90점 (사이는 부드럽게)
+# 최고점은 90점: 추가 비용(설비 등)이 더 있을 수 있어 예산이 넉넉해도 100점은 주지 않는다
+BUDGET_POINTS = ((0.7, 0.0), (1.0, 70.0), (1.3, 90.0))
+
+
+def _budget_score(ratio: float) -> float:
+    """기준점 사이를 부드럽게 잇는다 (각 기준점에서 기울기 0 → 꺾이는 점이 없음). 기준점 값은 BUDGET_POINTS."""
+    pts = BUDGET_POINTS
+    if ratio <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if ratio <= x1:
+            t = (ratio - x0) / (x1 - x0)
+            smooth = 3 * t * t - 2 * t ** 3  # smoothstep: 0→1, 양끝 기울기 0
+            return y0 + (y1 - y0) * smooth
+    return pts[-1][1]
+
+
 def budget_fit(ctx: ContextData | None, trdar: int, group: str, budget_max: int | None,
                store_size: str | None = None) -> dict:
-    """추정 창업비용 = 보증금 + 인테리어 + 권리금.
-    - 보증금 = 행정동 임대료 × 매장 대표 면적 × 12개월
+    """필요 자금 = 보증금 + 인테리어 + 권리금 + 설비 추가 + 초기 운영 자금.
+    - 보증금 = 행정동 월 임대료 × 12개월
     - 인테리어 = 매장 대표 면적 × 단가 (임시 가정)
     - 권리금 = 업종 대분류 평균 (만원 → 원)
-    점수 기준 (예산 ÷ 추정 비용): 0.5배 이하 0점, 1배 50점, 1.5배 이상 100점 (사이는 직선)."""
+    - 설비 추가 = 업종별 금액 (데이터 없음, 0원)
+    - 초기 운영 자금 = 월 임대료 × 3개월 (임시)
+    점수 기준 (예산 ÷ 필요 자금): 0.7배 0점, 1배 70점, 1.3배 이상 90점 (100점 없음)."""
     name = "예산 대비 비용"
     if ctx is None:
         return _item(name, None, None, UNAVAILABLE_REASON[name])
@@ -186,32 +210,37 @@ def budget_fit(ctx: ContextData | None, trdar: int, group: str, budget_max: int 
         return _item(name, None, None, "예산을 입력하지 않아 점수를 내지 않았습니다.")
 
     size_m2 = STORE_SIZE_AREA_M2[store_size]
-    deposit = area.dong_rent * size_m2 * DEPOSIT_MONTHS
+    deposit = area.dong_rent * DEPOSIT_MONTHS
     interior = size_m2 * INTERIOR_WON_PER_M2
     right_fee = rights * 10_000
-    cost = deposit + interior + right_fee
+    equipment = EQUIPMENT_EXTRA_WON.get(group, 0)
+    operating = area.dong_rent * OPERATING_MONTHS
+    cost = deposit + interior + right_fee + equipment + operating
     ratio = budget_max / cost
-    score = max(0.0, min(100.0, (ratio - 0.5) / 1.0 * 100))
+    score = _budget_score(ratio)
 
-    if ratio >= 1.5:
-        verdict = "여유 있음"
-    elif ratio >= 1.0:
-        verdict = "감당 가능 (빠듯함)"
-    else:
-        verdict = "부족함"
     def man(won: float) -> str:
         """10만 원 단위로 줄여서 '약 N만원' 형태로 쓴다"""
         return f"약 {round(won / 100_000) * 10:,}만원"
 
-    detail = (f"추정 창업비용 {man(cost)} = 보증금 {man(deposit)}(12개월) "
-              f"+ 인테리어 {man(interior)}({store_size}규모 {size_m2}㎡) "
-              f"+ 권리금 {man(right_fee)}")
-    basis = f"예산 {man(budget_max)}, {verdict}. {detail}"
+    pct = round(ratio * 100)
+    if ratio >= 1.0:
+        verdict = f"약 {round((ratio - 1) * 100)}% 여유가 있습니다."
+    else:
+        verdict = f"약 {round((1 - ratio) * 100)}% 부족합니다."
+    parts = [f"보증금 {man(deposit)}(12개월)", f"인테리어 {man(interior)}({store_size}규모 {size_m2}㎡)",
+             f"권리금 {man(right_fee)}", f"초기 운영 자금 {man(operating)}(3개월)"]
+    if equipment:
+        parts.insert(2, f"설비 {man(equipment)}")
+    basis = (f"입력하신 예산 {man(budget_max)}은 이 지역 평균 데이터 기준 필요 자금"
+             f"(보증금, 권리금, 인테리어, 초기 운영 자금 포함, {man(cost)})의 약 {pct}%입니다. {verdict} "
+             f"(내역: {' + '.join(parts)})")
     return _item(name, score, basis)
 
 
 def competition(ctx: ContextData | None, trdar: int, group: str) -> dict:
-    """같은 행정동 같은 업종 묶음의 점포 수를 행정동끼리 비교한다. 점포가 적을수록 점수가 높다."""
+    """같은 행정동 같은 업종 묶음의 점포 수를 행정동끼리 비교한다. 점포가 적을수록 점수가 높다.
+    점수가 낮으면 주변에 비슷한 상권이 많다는 뜻이고, 매출 잠재력·시간대 점수를 깎는 데 쓴다."""
     name = "경쟁 환경"
     if ctx is None:
         return _item(name, None, None, UNAVAILABLE_REASON[name])
@@ -246,37 +275,49 @@ def stability(ctx: ContextData | None, trdar: int, group: str) -> dict:
     return _item(name, _percentile_below(operate, key), basis)
 
 
-def evaluate_items(repo: PredictionRepository, trdar: int, group: str, cond: Condition,
+def evaluate_items(repo: PredictionRepository, trdar: int, industry: str, group: str, cond: Condition,
                    ctx: ContextData | None = None, budget_max: int | None = None,
-                   store_size: str | None = None, neighbor_avg: int | None = None) -> list[dict]:
-    """표의 항목 순서대로 6개 결과를 돌려준다. 데이터가 없는 항목은 점수 None 과 사유를 넣는다."""
+                   store_size: str | None = None, neighbor_avg: int | None = None,
+                   neighbor_basis: str | None = None) -> list[dict]:
+    """표의 항목 순서대로 6개 결과를 돌려준다. 예측 표는 소분류(industry), 상권 통계 기준은 묶음(group)을 쓴다."""
     items = [
-        sales_potential(repo, trdar, group, cond, neighbor_avg),
+        sales_potential(repo, trdar, industry, cond, neighbor_avg, neighbor_basis),
         budget_fit(ctx, trdar, group, budget_max, store_size),
         competition(ctx, trdar, group),
-        customer_fit(repo, trdar, group, cond),
+        customer_fit(repo, trdar, industry, cond),
         time_fit(ctx, trdar, group, cond),
         stability(ctx, trdar, group),
     ]
-    return _apply_competition(items)
+    sums = repo.group_area_sums(industry, cond)
+    sales_above_avg = bool(neighbor_avg and neighbor_avg > 0 and trdar in sums and sums[trdar] >= neighbor_avg)
+    return _apply_competition(items, sales_above_avg)
 
 
-# 시간대 점수는 주변 경쟁이 심하면 깎는다. 경쟁 점수 0점이면 30% 감점, 100점이면 감점 없음 (기준 숫자, 팀 확정 전)
-MAX_COMPETITION_PENALTY = 0.30
+# 주변 경쟁이 심하면 깎는다. 경쟁 점수 0점이면 감점 최대, 100점이면 감점 없음 (기준 숫자, 팀 확정 전)
+MAX_TIME_PENALTY = 0.30    # 시간대 적합성 최대 감점
+MAX_SALES_PENALTY = 0.20   # 매출 잠재력 최대 감점: 예상매출이 주변 같은 업종 평균 이상일 때만 적용
 
 
-def _apply_competition(items: list[dict]) -> list[dict]:
-    time_item = next(i for i in items if i["항목"] == "시간대 적합성")
+def _apply_competition(items: list[dict], sales_above_avg: bool) -> list[dict]:
     comp_item = next(i for i in items if i["항목"] == "경쟁 환경")
-    if time_item["점수"] is None or comp_item["점수"] is None:
+    if comp_item["점수"] is None:
         return items
-    raw = time_item["점수"]
     comp = comp_item["점수"]
-    factor = 1 - MAX_COMPETITION_PENALTY * (1 - comp / 100)
-    time_item["점수"] = round(raw * factor, 1)
-    time_item["근거"] = (f"{time_item['근거']}. 주변 경쟁 반영: 경쟁 점수 {comp:.1f}점에 따라 "
+    rules = [("시간대 적합성", MAX_TIME_PENALTY, "주변 경쟁 반영")]
+    if sales_above_avg:
+        rules.append(("매출 잠재력", MAX_SALES_PENALTY,
+                      "예상매출은 주변 평균 이상이지만 주변 경쟁 반영(이미 자리 잡은 같은 업종이 많음)"))
+    for name, max_penalty, reason in rules:
+        item = next(i for i in items if i["항목"] == name)
+        if item["점수"] is None:
+            continue
+        raw = item["점수"]
+        factor = 1 - max_penalty * (1 - comp / 100)
+        item["점수"] = round(raw * factor, 1)
+        item["근거"] = (f"{item['근거']}. {reason}: 경쟁 점수 {comp:.1f}점에 따라 "
                         f"{(1 - factor) * 100:.0f}% 감점 (감점 전 {raw:.1f}점)")
     return items
+
 
 # 총점 가중치 (임시 값, 팀 확정 전). 점수가 있는 항목만 골라 가중 평균을 낸다.
 TOTAL_WEIGHTS = {

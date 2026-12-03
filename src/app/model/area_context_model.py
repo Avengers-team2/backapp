@@ -7,7 +7,7 @@ from app.infrastructure.postgresql import Base
 class AreaContextStat(Base):
     """상권 × 업종 소분류 × 기준 분기 한 줄의 추가 특성 (점수 계산용).
 
-    출처: 백엔드 데이터 폴더의 merged_data.csv (최신 분기만 저장)
+    (값은 DB 에 저장된 것을 읽는다. 외부 원본 파일은 연결하지 않음)
     - 행정동 코드, 행정동 임대료: 예산 대비 비용 계산
     - 유사 업종 점포 수, 상권 변화 지표, 운영·폐업 영업 개월: 경쟁 환경, 상권 안정성 계산
     """
@@ -41,7 +41,7 @@ class AreaContextStat(Base):
 
 
 class RightsPremiumStat(Base):
-    """서울 업종 대분류별 권리금 수준 평균 (만원). 출처: 백엔드 데이터 폴더의 rights_premium_seoul.csv"""
+    """서울 업종 대분류별 권리금 수준 평균 (만원). (DB 에 저장된 값을 읽는다)"""
     __tablename__ = "rights_premium_stat"
     __table_args__ = (UniqueConstraint("year", "category", name="uq_rights_premium_stat"),)
 
