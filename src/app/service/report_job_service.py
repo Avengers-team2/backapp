@@ -23,11 +23,11 @@ from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDT
 from app.service.report_ai_service import analyze_report
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_area_compare_util import build_detail_comparison
+from app.util.report_analysis_util import analysis_summary, industry_name
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_score_util import apply_finance_cap
 from app.util.report_text_util import extract_report_text, has_enough_text
-from app.util.industry_map_util import to_industry_code
 from app.util.trdar_util import find_trdar
 
 log = ensure_log_output(logging.getLogger(__name__))
@@ -131,10 +131,8 @@ class ReportJobService:
         return [
             ReportAnalysisOptionDTO(
                 analysis_id=analysis.analysis_id,
-                region=_region_label(inp.input_trdar_cd, with_place=True),
-                industry=inp.input_industry_small,
-                score=float(analysis.analysis_total_score) if analysis.analysis_total_score is not None else None,
                 created_at=analysis.analysis_created_at,
+                **analysis_summary(analysis, inp),
             )
             for analysis, inp in rows
         ]
@@ -158,10 +156,8 @@ class ReportJobService:
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=inp.input_industry_small,
-            analysis_industry_code=to_industry_code(
-                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
-            ),
+            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=force,
         )
@@ -291,10 +287,8 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=inp.input_industry_small,
-            analysis_industry_code=to_industry_code(
-                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
-            ),
+            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=True,   # 막지 않고 일치 여부 플래그만 받는다
         )
@@ -310,7 +304,7 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
         rows = [
             required_row("region", "지역", _region_label(inp.input_trdar_cd),
                          area["name"] if area else None, judgment.plan_region, judgment.region_mismatch),
-            required_row("industry", "업종", inp.input_industry_small, None,
+            required_row("industry", "업종", industry_name(inp.input_industry_small), None,
                          judgment.plan_industry, judgment.industry_mismatch),
         ]
 
