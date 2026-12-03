@@ -168,6 +168,12 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
                                           problem=f"{ITEM_NAMES[key]} 관련 내용을 찾지 못했습니다.",
                                           action=f"{ITEM_NAMES[key]} 내용을 추가해 주세요."))
 
+        # 보통(3단계) 항목도 항목별 보완할 점(gaps) 중 첫 번째를 "낮음" 제안으로 올린다 (미흡 이하는 위에서 이미 제안함)
+        if score == 3 and gaps:
+            suggestions.append(Suggestion(priority="낮음",
+                                          problem=f"{ITEM_NAMES[key]}: {gaps[0]}",
+                                          action=f"{ITEM_NAMES[key]} 내용을 금액·인원·기간 등 구체적인 근거와 함께 더 채워 주세요."))
+
         items.append(ItemReview(item_key=key, score=score, evidence=evidence, strengths=strengths, gaps=gaps))
 
     finance, finance_source = await extract_finance_for_model(text, paragraphs)

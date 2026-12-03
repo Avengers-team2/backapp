@@ -53,9 +53,12 @@ class ReportStartRequestDTO(BaseModel):
 # 연결한 상권 분석 목록 한 줄
 class ReportAnalysisOptionDTO(BaseModel):
     analysis_id: int
-    region: str
-    industry: str
-    score: float | None = None
+    title: str                          # 예: "가로수길 · 양식음식점"
+    region: str                         # 예: "강남구 신사동"
+    region_detail: str | None = None    # 예: "가로수길" (상권 이름)
+    industry_code: str                  # 예: "CS100004"
+    industry_name: str                  # 예: "양식음식점"
+    score: float | None = None          # 종합 점수 (소수점 그대로, 없으면 null)
     created_at: datetime | None = None
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)

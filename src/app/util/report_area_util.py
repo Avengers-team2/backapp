@@ -80,6 +80,10 @@ INDUSTRY_GROUPS: dict[str, list[str]] = {
     "카페": ["카페", "커피 전문점", "커피숍", "커피", "디저트 카페"],
     "스터디 카페": ["스터디 카페", "스터디카페", "독서실"],
     "베이커리": ["베이커리", "제과점", "빵집"],
+    "중식": ["중식", "중식음식점", "중국집", "중화요리"],
+    "일식": ["일식", "일식음식점", "라멘", "돈카츠", "초밥"],
+    "한식": ["한식", "한식음식점"],
+    "양식": ["양식", "양식음식점"],
 }
 _GROUP_MEMBERS = sorted(
     ((_squash(m), key) for key, members in INDUSTRY_GROUPS.items() for m in members),
@@ -154,7 +158,7 @@ def find_plan_industry(text: str, analysis_industry: str = "", file_name: str = 
 
 
 def _dong_key(dong: str) -> str:
-    return re.sub(r"\d+", "", _squash(dong))   # 망원1동 ↔ 망원동은 같은 동으로 본다
+    return re.sub(r"\d+가?\d*", "", _squash(dong))   # 망원1동 ↔ 망원동, 성수1가2동 ↔ 성수동은 같은 동으로 본다
 
 
 @dataclass

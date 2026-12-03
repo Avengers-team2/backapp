@@ -102,7 +102,8 @@ class LinkedAnalysisDTO(BaseModel):
     area_code: str                          # 상권 코드 (input_trdar_cd)
     area_name: str | None = None            # 상권 이름 (예: 역삼역), 못 찾으면 null
     region: str
-    industry: str
+    industry: str                           # 업종 이름 (예: 양식음식점)
+    industry_code: str | None = None        # 업종 코드 (예: CS100004)
     saved_at: datetime | None = None
     score: float | None = None              # 종합 적합도
     grade: str | None = None

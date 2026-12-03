@@ -101,6 +101,25 @@ def _item_kind(text: str) -> str | None:
     return None
 
 
+# OCR이 "5-2. 자금 조달" 같은 소제목을 놓쳐도 되도록, 항목 줄은 그 줄의 단어를 먼저 보고 칸을 정한다.
+# 매출·순이익·회수 기간·손익분기점 줄은 아래 문장 패턴이 따로 읽으므로 항목으로 넣지 않는다.
+SUMMARY_LINE_PATTERN = r"매출|이익|순\s*수익|손[익의]\s*분기|회수|객단가"
+
+
+def _row_kind(section: str, text: str, has_finance_section: bool) -> str | None:
+    if not has_finance_section:
+        return _item_kind(text)
+    kind = _item_kind(text)
+    # "대출 이자"·"대출 상환"은 월 비용이므로 자금 조달로 옮기지 않는다
+    if kind == "funding" and re.search(r"이자|상환", text):
+        kind = None
+    if kind:
+        return kind
+    if re.search(SUMMARY_LINE_PATTERN, text):
+        return None
+    return _section_kind(section)
+
+
 def _item_name(text: str, amount_start: int) -> str:
     """금액 앞 글자를 항목 이름으로 쓴다. 앞의 목록 기호·뒤의 조사·기호는 뗀다."""
     name = text[:amount_start]
@@ -213,7 +232,7 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
         if is_sentence:
             kind = None
         else:
-            kind = _section_kind(section) if has_finance_section else _item_kind(text)
+            kind = _row_kind(section, text, has_finance_section)
         if not amounts:
             # 단위가 빠진 월 비용 항목 줄 → 바로 앞 문단의 단위를 붙인다
             if kind == "monthly" and unit:
