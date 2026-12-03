@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enum.report_enum import ReportStatus
 from app.infrastructure.postgresql import get_postgresql_db
+from app.model.report_export_model import ReportExport
 from app.model.report_job_model import ReportJob
 
 
@@ -90,11 +91,17 @@ class ReportJobRepository:
         await self.db.execute(query)
         await self.db.commit()
 
-    # 7. 검토 요청 삭제
+    # 7. 검토 요청 삭제 (검토 결과 report_export 가 report_job 을 참조하므로 결과부터 지운다)
     async def delete_job(self, report_job_id: int) -> None:
-        query = delete(ReportJob).where(ReportJob.report_job_id == report_job_id)
-        await self.db.execute(query)
+        await self.db.execute(delete(ReportExport).where(ReportExport.report_job_id == report_job_id))
+        await self.db.execute(delete(ReportJob).where(ReportJob.report_job_id == report_job_id))
         await self.db.commit()
+
+    # 7-1. 검토 보고서 PDF 파일 경로 (삭제할 때 S3 파일도 지우려고)
+    async def get_export_paths(self, report_job_id: int) -> list[str]:
+        query = select(ReportExport.export_file_path).where(ReportExport.report_job_id == report_job_id)
+        result = await self.db.execute(query)
+        return [path for path in result.scalars().all() if path]
 
     # 8. 연결한 상권 분석 번호 저장 (검토 시작 때)
     async def set_analysis_id(self, report_job_id: int, analysis_id: int | None) -> None:
