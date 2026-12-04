@@ -21,6 +21,10 @@ class AreaCompareRow(BaseModel):
     plan_number: float | None = None                # 기획서 쪽 숫자
     unit: str | None = None                         # 숫자 단위 ("만 원" · "곳")
     diff_rate: float | None = None                  # 기획서 ÷ 상권 − 1 (%). 52 = 상권보다 52% 높음
+    # 근거 점검 (모두 선택값). 숫자가 적합해도 근거가 빠졌으면 verdict 가 DIFF 가 된다
+    plan_quote: str | None = None                   # 판정 근거가 된 기획서 원문 한 줄 (60자 이내)
+    basis_missing: list[str] = Field(default_factory=list)  # 빠진 근거 이름 (예: ["좌석 수·회전율", "부가세 기준"])
+    fix: str | None = None                          # 수정 방법 문장
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel  # JS 카멜 -> Snake로 변경해서 받기
 
@@ -52,6 +53,10 @@ class ReportResultFinanceDTO(BaseModel):
     original: str | None = None
     formula: str | None = None
     result: str             # 일치 / 불일치 / 근거 누락
+    # 내용 기준 적합성 (모두 선택값. 예전 결과에는 없다)
+    fit: Literal["FIT", "REVIEW", "UNKNOWN"] | None = None   # 적합 / 검토 필요 / 확인 불가
+    fit_reason: str | None = None                            # 짧은 한 줄 (예: "계산은 맞음 · 고정비·변동비 구분 없음")
+    fix: str | None = None                                   # 수정 방법 문장
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
