@@ -6,6 +6,8 @@ from app.enum.post_report_enum import PostReportStatus
 from app.schema.admin_post_schema import AdminPostListResponseDTO, AdminReportProcessDTO
 from app.schema.post_report_schema import PostReportAdminResponseDTO
 from app.service.admin_post_service import AdminPostService, get_admin_post_service
+from app.schema.user_sanction_schema import WarningCreateDTO, WarningResultDTO
+from app.service.user_sanction_service import UserSanctionService, get_user_sanction_service
 from app.dependencie.admin_dependency import require_admin
 
 # 관리자 글 관리 + 신고 처리 (전부 require_admin)
@@ -66,3 +68,16 @@ async def admin_delete_post(
         message="글 삭제 완료",
         data=resolved_count  # 함께 처리 완료된 신고 수
     )
+
+
+# 5. 글 작성자에게 경고 (POST /admin/posts/{post_id}/warnings) - 같은 글로는 1번만, 3회마다 정지 단계 올라감
+@router.post("/{post_id}/warnings", summary="[관리자] 글 작성자 경고", response_model=ApiResponseDTO[WarningResultDTO])
+async def admin_warn_post_author(
+    post_id: int,
+    warning_dto: WarningCreateDTO,
+    admin: AdminClaimDTO = Depends(require_admin),
+    sanction_service: UserSanctionService = Depends(get_user_sanction_service)
+):
+    data = await sanction_service.warn_post_author(post_id, admin.admin_id, warning_dto.warning_reason)
+    message = "경고 완료 (정지 적용됨)" if data.newly_suspended else "경고 완료"
+    return ApiResponseDTO(success=True, message=message, data=data)
