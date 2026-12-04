@@ -16,7 +16,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from shapely import STRtree
-from shapely.geometry import Point, shape
+from shapely.geometry import Point, box, shape
 from shapely.ops import nearest_points
 
 GEOJSON_PATH = Path(__file__).resolve().parents[1] / "data" / "geo" / "seoul_trdar.geojson"
@@ -125,3 +125,23 @@ def get_trdar_polygon(code: str) -> dict | None:
     features, _, _, by_code = data
     idx = by_code.get(code)
     return None if idx is None else _to_item(features[idx], 0)
+
+
+def areas_in_bounds(south: float, west: float, north: float, east: float, limit: int = 300) -> dict:
+    """지도 화면 범위(남, 서, 북, 동)와 겹치는 상권들. 지도 미리 받기용이라 가볍게 준다 (GeoJSON 원본 대신 카카오 좌표만).
+    반환: {total: 범위 안 전체 상권 수, items: 최대 limit개}"""
+    data = _load()
+    if data is None:
+        raise FileNotFoundError(str(GEOJSON_PATH))
+    features, _, tree, _ = data
+    hits = sorted(int(i) for i in tree.query(box(west, south, east, north), predicate="intersects"))
+    items = []
+    for i in hits[:limit]:
+        p = features[i]["properties"]
+        items.append({
+            "code": p["code"], "name": p["name"], "type_name": p["type_name"],
+            "gu": p["gu"], "dong": p["dong"],
+            "center_lat": p["center_lat"], "center_lng": p["center_lng"],
+            "kakao_polygons": _to_kakao_polygons(features[i]["geometry"]),
+        })
+    return {"total": len(hits), "items": items}
