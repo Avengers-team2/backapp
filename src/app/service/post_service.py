@@ -10,17 +10,21 @@ from app.repository.post_like_repository import PostLikeRepository, get_post_lik
 from app.repository.post_bookmark_repository import PostBookmarkRepository, get_post_bookmark_repository
 from app.schema.post_bookmark_schema import PostBookmarkStatusResponseDTO
 from app.service.post_image_service import PostImageService, get_post_image_service
+from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
+from app.service.user_sanction_service import ensure_can_write
 
 
 class PostService:
     def __init__(self, post_repo: PostRepository, like_repo: PostLikeRepository, bookmark_repo: PostBookmarkRepository,
-                 image_service: PostImageService):
+                 image_service: PostImageService, sanction_repo: UserSanctionRepository):
         self.post_repo = post_repo
         self.like_repo = like_repo
         self.bookmark_repo = bookmark_repo
         self.image_service = image_service
+        self.sanction_repo = sanction_repo
 
     async def create_post(self, user_id: int, post: PostCreateDTO) -> int:
+        await ensure_can_write(self.sanction_repo, user_id)  # 경고 누적 정지 중이면 403
         _check_writable_category(post.post_category)
         new_post_id = await self.post_repo.create_post(user_id, post)
         await self.image_service.save_images(new_post_id, post.post_image_urls)
@@ -215,9 +219,10 @@ def get_post_service(
         post_repository: PostRepository = Depends(get_post_repository),
         like_repository: PostLikeRepository = Depends(get_post_like_repository),
         bookmark_repository: PostBookmarkRepository = Depends(get_post_bookmark_repository),
-        image_service: PostImageService = Depends(get_post_image_service)
+        image_service: PostImageService = Depends(get_post_image_service),
+        sanction_repository: UserSanctionRepository = Depends(get_user_sanction_repository)
     ):
-    return PostService(post_repository, like_repository, bookmark_repository, image_service)
+    return PostService(post_repository, like_repository, bookmark_repository, image_service, sanction_repository)
 
 
 # ===== 공통 함수 =====
