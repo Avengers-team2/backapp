@@ -2,14 +2,15 @@ import asyncio
 
 from fastapi import Depends, HTTPException, status
 
-from app.forecast import industry_group
-from app.forecast.config import MODEL_VERSION
-from app.forecast.area_list import area_codes_with_data, industries_for_area
-from app.forecast.fallback import resolve_area
-from app.forecast.live_db import next_quarter
-from app.forecast.service import UnknownIndustry
-from app.forecast.service import (
+from app.service.analysis_engine_service import MODEL_VERSION
+from app.service.analysis_engine_service import area_codes_with_data, industries_for_area
+from app.service.analysis_engine_service import resolve_area
+from app.service.analysis_engine_service import next_quarter
+from app.service.analysis_engine_service import UnknownIndustry
+from app.service.analysis_engine_service import (
     ALL_DAYS,
+    all_codes,
+    group_of,
     ALL_SLOTS,
     ANY,
     ForecastInput,
@@ -47,7 +48,7 @@ MANWON = 10_000
 
 def _load_context_or_none():
     """점수용 추가 데이터. DB 를 못 읽으면 None (해당 항목만 점수 없이 사유를 보여준다)."""
-    from app.forecast.context import load_context
+    from app.service.analysis_engine_service import load_context
     try:
         return load_context()
     except Exception:
@@ -56,10 +57,37 @@ def _load_context_or_none():
 
 def _load_model_or_none():
     """최종모델2 (final_model2_10.pth). 파일이 없거나 깨졌으면 None."""
-    from app.forecast.model import load_model
+    from app.service.analysis_engine_service import load_model
     try:
         return load_model()
     except Exception:
+        return None
+
+
+def _build_ai_comment(result: dict) -> str | None:
+    """분석 결과 값을 Gemini에 보내 자연어 해설을 받는다. 프롬프트는 app/llm_prompt/analysis_engine_prompt.md.
+    키가 없거나 호출이 실패하면 None을 돌려준다 (분석 결과 자체는 영향을 받지 않는다)."""
+    import json
+    import logging
+    from pathlib import Path
+
+    try:
+        prompt_path = Path(__file__).resolve().parents[1] / "llm_prompt" / "analysis_engine_prompt.md"
+        system_prompt = prompt_path.read_text(encoding="utf-8")
+        keys = ("선택_상권_이름", "예측_매출_합계", "기준_분기_실제_매출", "서울_상위", "점수",
+                "항목별_점수", "대체_상권", "추가_정보")
+        payload = {k: result.get(k) for k in keys}
+        from langchain_core.messages import HumanMessage, SystemMessage
+        from app.infrastructure.llm import get_area_llm
+        reply = get_area_llm().invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=json.dumps(payload, ensure_ascii=False, default=str)),
+        ])
+        text = reply.content if isinstance(reply.content, str) else "".join(
+            part.get("text", "") for part in reply.content if isinstance(part, dict))
+        return text.strip() or None
+    except Exception as e:
+        logging.getLogger(__name__).warning("AI 해설 생성 실패: %s", e)
         return None
 
 
@@ -93,13 +121,13 @@ def _substitute_info(selected_code, chosen: dict) -> dict | None:
 
 
 def _model_features():
-    from app.forecast.context import load_model_features
+    from app.service.analysis_engine_service import load_model_features
     return load_model_features()
 
 
 def _build_info_or_none(ctx, trdar_cd: int, industry_code: str):
     """정보판과 참고 매출. 실패하면 둘 다 None (화면에서 정보판을 숨긴다)."""
-    from app.forecast.info_panel import build_info
+    from app.service.analysis_engine_service import build_info
     try:
         return build_info(ctx, trdar_cd, industry_code)
     except Exception:
@@ -114,7 +142,7 @@ class AnalysisService:
     async def create_input(self, user_id: int, dto: AnalysisInputCreateDTO) -> int:
         if not exists_trdar(dto.trdar_cd):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "존재하지 않는 상권 코드입니다.")
-        if industry_group.group_of(dto.industry_code) is None:
+        if group_of(dto.industry_code) is None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "지원하지 않는 업종 소분류 코드입니다.")
         try:
             build_condition(dto.operating_days, dto.operating_times, dto.target_gender, dto.target_ages)
@@ -129,15 +157,14 @@ class AnalysisService:
     async def run_analysis(self, user_id: int, input_id: int) -> dict:
         inp = await self._get_own_input(user_id, input_id)
         saved = await self.input_repo.get_analysis_by_input(input_id)
-        # [임시] 저장된 결과를 건너뛰고 항상 새로 계산한다 (코드 변경이 바로 보이도록). 되돌리려면 아래 if를 원래 조건으로 복구.
-        if False and saved and saved.analysis_model_version == MODEL_VERSION and saved.analysis_result_detail:
+        if saved and saved.analysis_model_version == MODEL_VERSION and saved.analysis_result_detail:
             return dict(saved.analysis_result_detail)
 
         try:
             cond = build_condition(*_condition_args(inp))
         except InvalidCondition as e:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
-        if industry_group.group_of(inp.input_industry_small) is None:
+        if group_of(inp.input_industry_small) is None:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "지원하지 않는 업종 소분류 코드입니다.")
 
         data = ForecastInput(trdar_cd=int(inp.input_trdar_cd), industry_code=inp.input_industry_small,
@@ -169,11 +196,19 @@ class AnalysisService:
             result["analysis_result_detail"] = await asyncio.to_thread(
                 insights.result_detail, str(data.trdar_cd), data.industry_code)
             result["대체_상권"] = _substitute_info(inp.input_trdar_cd, chosen)
+            # 추가 정보 탭용: 분석 실행 때 같이 만들어 저장해 두면, 탭을 누를 때 따로 계산하지 않는다
+            try:
+                result["추가_정보"] = await asyncio.to_thread(self._build_insights, inp, data.industry_code)
+            except Exception:
+                result["추가_정보"] = None
             selected_names = {a["code"]: a["name"] for a in load_trdar_list()}
             result["선택_상권_코드"] = str(inp.input_trdar_cd)
             result["선택_상권_이름"] = selected_names.get(str(inp.input_trdar_cd))
         except FileNotFoundError as e:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e))
+
+        # AI 해설: 분석 결과를 바탕으로 미리 만들어 함께 저장한다. 실패하면 None (규칙 기반 문장은 그대로 나간다)
+        result["AI_해설"] = await asyncio.to_thread(_build_ai_comment, result)
 
         await self.input_repo.create_analysis({
             "input_id": input_id,
@@ -319,7 +354,7 @@ class AnalysisService:
         industries = await asyncio.to_thread(industries_for_area, trdar_code)
         front = front_industries_by_code()
         items = []
-        for code in industry_group.all_codes():
+        for code in all_codes():
             status_value = "analyzed"  # 업종 구분은 화면에 표시하지 않는다 (모든 업종을 선택 가능하게)
             items.append({
                 "industryCode": code,
@@ -339,7 +374,7 @@ class AnalysisService:
         return await asyncio.to_thread(self._build_insights, inp, industry_cd)
 
     def _build_insights(self, inp, industry_cd: str) -> dict:
-        from app.forecast.context import load_model_features, load_context
+        from app.service.analysis_engine_service import load_model_features, load_context
         ctx = _load_context_or_none()
         features = load_model_features()
         chosen = resolve_area(int(inp.input_trdar_cd), industry_cd, features, ctx) if features else {"code": None}

@@ -5,11 +5,13 @@
 """
 import unittest
 
-from app.forecast import industry_group
-from app.forecast.context import load_context
-from app.forecast.model import load_model
-from app.forecast.service import (
+from app.service.analysis_engine_service import load_context
+from app.service.analysis_engine_service import load_model
+from app.service.analysis_engine_service import (
+    GROUPS,
     ForecastInput,
+    all_codes,
+    group_of,
     InvalidCondition,
     UnknownIndustry,
     build_condition,
@@ -35,15 +37,15 @@ def forecast(data, cond, ctx=None):
 
 class IndustryGroupTest(unittest.TestCase):
     def test_eleven_groups_and_63_codes(self):
-        self.assertEqual(len(industry_group.GROUPS), 11)
-        codes = industry_group.all_codes()
+        self.assertEqual(len(GROUPS), 11)
+        codes = all_codes()
         self.assertEqual(len(codes), 63)
         self.assertEqual(len(set(codes)), 63, "같은 코드가 두 묶음에 들어 있으면 안 된다")
 
     def test_group_lookup(self):
-        self.assertEqual(industry_group.group_of("CS300009"), "식료품편의점")
-        self.assertEqual(industry_group.group_of("CS100001"), "음식")
-        self.assertIsNone(industry_group.group_of("CS999999"))
+        self.assertEqual(group_of("CS300009"), "식료품편의점")
+        self.assertEqual(group_of("CS100001"), "음식")
+        self.assertIsNone(group_of("CS999999"))
 
 
 class ConditionTest(unittest.TestCase):
@@ -159,21 +161,21 @@ class ScoringTest(unittest.TestCase):
         self.assertIn("하루 전체 평균 유동인구", items["시간대 적합성"]["근거"])
 
     def test_no_context_gives_reason_not_crash(self):
-        from app.forecast.scoring import competition, stability, budget_fit
+        from app.service.analysis_engine_service import competition, stability, budget_fit
         self.assertIsNone(competition(None, TEST_AREA, "식료품편의점")["점수"])
         self.assertIsNone(stability(None, TEST_AREA, "식료품편의점")["점수"])
         self.assertIsNone(budget_fit(None, TEST_AREA, "식료품편의점", 1)["점수"])
 
     def test_budget_formula_when_unit_confirmed(self):
-        from app.forecast import context as ctxmod
-        from app.forecast.scoring import budget_fit
+        from app.service.analysis_engine_service import build_context, INTERIOR_WON_PER_M2
+        from app.service.analysis_engine_service import budget_fit
         rows = [{"trdar_cd": "1", "industry_code": "CS300009", "dong_code": "D1", "dong_rent": 100.0,
                  "area_m2": 10.0, "store_count": 1, "operate_months": 1, "close_months": 1,
                  "seoul_operate_months": 1, "seoul_close_months": 1}]
         rights = [{"year": 2025, "category": "도매 및 소매", "avg_manwon": 1.0}]
-        data = ctxmod.build_context(rows, rights)
+        data = build_context(rows, rights)
         # 보증금 100 × 12 + 인테리어 30㎡ × 100만원 + 권리금 1만원(10,000원) + 운영 자금 100 × 3
-        cost = 100 * 12 + 30 * ctxmod.INTERIOR_WON_PER_M2 + 10_000 + 100 * 3
+        cost = 100 * 12 + 30 * INTERIOR_WON_PER_M2 + 10_000 + 100 * 3
         item = budget_fit(data, 1, "식료품편의점", cost, store_size="소")
         self.assertAlmostEqual(item["점수"], 70.0)  # 예산 = 필요 자금 (1배) → 70점
         item = budget_fit(data, 1, "식료품편의점", int(cost * 1.3), store_size="소")
@@ -204,7 +206,7 @@ class ScoringTest(unittest.TestCase):
         self.assertIn("오전", items["시간대 적합성"]["근거"])
 
     def test_total_score_is_weighted_average(self):
-        from app.forecast.scoring import TOTAL_WEIGHTS, total_score
+        from app.service.analysis_engine_service import TOTAL_WEIGHTS, total_score
         items = [{"항목": "매출 잠재력", "점수": 100.0}, {"항목": "상권 안정성", "점수": 0.0},
                  {"항목": "예산 대비 비용", "점수": None}]
         expected = (TOTAL_WEIGHTS["매출 잠재력"] * 100 + TOTAL_WEIGHTS["상권 안정성"] * 0) / (
@@ -213,7 +215,7 @@ class ScoringTest(unittest.TestCase):
         self.assertIsNone(total_score(items=[{"항목": "매출 잠재력", "점수": None}]))
 
     def test_percentile_math(self):
-        from app.forecast.scoring import _percentile_below, _top_percent
+        from app.service.analysis_engine_service import _percentile_below, _top_percent
         values = {1: 10.0, 2: 20.0, 3: 30.0}
         self.assertAlmostEqual(_percentile_below(values, 2), 100 / 3)
         self.assertAlmostEqual(_top_percent(values, 2), 200 / 3)  # 나보다 높은 상권 1곳 + 나 = 2/3
