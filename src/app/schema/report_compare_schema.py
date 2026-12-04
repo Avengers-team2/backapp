@@ -15,6 +15,12 @@ class AreaCompareRow(BaseModel):
     plan_note: str | None = None                    # 기획서 쪽 보충 설명
     result: Literal["MATCH", "DIFF", "MISSING"]     # 일치 / 차이 / 기획서에 없음
     diff_text: str | None = None                    # 차이 표시 (예: "+52%", 없으면 null)
+    # 아래는 숫자 항목(월매출·점포 수 등)의 막대·판정용. 글 항목이거나 옛 결과에는 없다 (모두 선택값)
+    verdict: Literal["MATCH", "DIFF", "BIG_DIFF", "MISSING_IN_PLAN", "NO_DATA"] | None = None  # 있으면 화면이 이 판정을 우선 씀
+    analysis_number: float | None = None            # 상권 분석 쪽 숫자
+    plan_number: float | None = None                # 기획서 쪽 숫자
+    unit: str | None = None                         # 숫자 단위 ("만 원" · "곳")
+    diff_rate: float | None = None                  # 기획서 ÷ 상권 − 1 (%). 52 = 상권보다 52% 높음
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 

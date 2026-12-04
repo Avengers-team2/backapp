@@ -2,7 +2,7 @@
 
 서비스 로직은 PredictionRepository 인터페이스만 쓴다.
 나중에 서버 DB(PostgreSQL 등)로 바꿀 때는 아래 SqlitePredictionRepository 와 같은 메서드를 가진 클래스를 새로 만들고
-get_prediction_repository() 만 고치면 된다.
+호출하는 쪽의 생성 코드만 고치면 된다.
 """
 import sqlite3
 from abc import ABC, abstractmethod
@@ -221,8 +221,3 @@ class SqlitePredictionRepository(PredictionRepository):
             if den and den > 0:
                 out[int(trdar)] = float(num or 0) / float(den)
         return out
-
-
-@lru_cache(maxsize=1)
-def get_prediction_repository() -> PredictionRepository:
-    return SqlitePredictionRepository()

@@ -23,11 +23,11 @@ from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDT
 from app.service.report_ai_service import analyze_report
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_area_compare_util import build_detail_comparison
+from app.util.report_analysis_util import analysis_summary, industry_name
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_score_util import apply_finance_cap
 from app.util.report_text_util import extract_report_text, has_enough_text
-from app.util.industry_map_util import to_industry_code
 from app.util.trdar_util import find_trdar
 
 log = ensure_log_output(logging.getLogger(__name__))
@@ -36,7 +36,8 @@ ALLOWED_FILE_TYPES = {"pdf", "docx", "png", "jpg", "jpeg"}   # 기획서 허용 
 IMAGE_FILE_TYPES = {"png", "jpg", "jpeg"}
 MAX_FILE_SIZE = 10 * 1024 * 1024            # 10MB (s3_api와 동일)
 ANALYSIS_OPTION_LIMIT = 20                  # 연결할 상권 분석 목록 최대 개수
-DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED}   # 시작 전이거나 실패한 것만 삭제 가능
+# 시작 전·실패·완료된 것만 삭제 가능 (진행 중인 검토는 백그라운드 작업이 돌고 있어서 막는다)
+DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED, ReportStatus.COMPLETED}
 
 
 # 예외처리
@@ -131,10 +132,8 @@ class ReportJobService:
         return [
             ReportAnalysisOptionDTO(
                 analysis_id=analysis.analysis_id,
-                region=_region_label(inp.input_trdar_cd, with_place=True),
-                industry=inp.input_industry_small,
-                score=float(analysis.analysis_total_score) if analysis.analysis_total_score is not None else None,
                 created_at=analysis.analysis_created_at,
+                **analysis_summary(analysis, inp),
             )
             for analysis, inp in rows
         ]
@@ -158,10 +157,8 @@ class ReportJobService:
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=inp.input_industry_small,
-            analysis_industry_code=to_industry_code(
-                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
-            ),
+            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=force,
         )
@@ -193,13 +190,17 @@ class ReportJobService:
         job = await self._get_owned_job(user_id, report_job_id)
 
         if job.report_job_status not in DELETABLE_STATUSES:
-            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중이거나 끝난 요청은 삭제할 수 없습니다.")
+            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중인 요청은 삭제할 수 없습니다.")
 
-        try:
-            await self.s3_service.delete_file(job.report_job_file_path)
-        except Exception:
-            pass   # S3에 파일이 없어도 DB 기록은 지운다.
+        # 원본 기획서 + 검토 보고서 PDF 파일을 S3에서 지운다 (완료된 검토는 보고서가 있음)
+        file_paths = [job.report_job_file_path] + await self.report_job_repo.get_export_paths(report_job_id)
+        for path in file_paths:
+            try:
+                await self.s3_service.delete_file(path)
+            except Exception:
+                pass   # S3에 파일이 없어도 DB 기록은 지운다.
 
+        # 검토 결과(report_export) → 검토 요청(report_job) 순서로 완전 삭제
         await self.report_job_repo.delete_job(report_job_id)
 
     # 본인 요청인지 확인
@@ -291,10 +292,8 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=inp.input_industry_small,
-            analysis_industry_code=to_industry_code(
-                inp.input_industry_large, inp.input_industry_mid, inp.input_industry_small
-            ),
+            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=True,   # 막지 않고 일치 여부 플래그만 받는다
         )
@@ -310,7 +309,7 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
         rows = [
             required_row("region", "지역", _region_label(inp.input_trdar_cd),
                          area["name"] if area else None, judgment.plan_region, judgment.region_mismatch),
-            required_row("industry", "업종", inp.input_industry_small, None,
+            required_row("industry", "업종", industry_name(inp.input_industry_small), None,
                          judgment.plan_industry, judgment.industry_mismatch),
         ]
 
