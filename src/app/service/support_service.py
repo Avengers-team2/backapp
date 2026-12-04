@@ -9,12 +9,12 @@ from fastapi import Depends, HTTPException, status
 from app.infrastructure.external.public_data_api import CollectError, collect_all
 from app.repository.analysis_input_repository import AnalysisInputRepository, get_analysis_input_repository
 from app.schema.support_schema import SupportProgramDTO
-from app.util.support_util import NATIONWIDE, clip, to_category_group
+from app.util.industry_map_util import label_by_code
+from app.util.support_util import clip, to_category_group
 
 log = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 30 * 60
-RETRY_AFTER_SECONDS = 60
 RESULT_LIMIT = 300
 SUMMARY_LENGTH = 120
 
@@ -27,6 +27,42 @@ STATUS_WORDS: dict[str, list[str]] = {
 }
 
 
+LARGE_WORDS: dict[str, list[str]] = {
+    "외식업": ["외식", "음식", "식품", "요식", "푸드", "식당", "먹거리"],
+    "도소매업": ["유통", "판로", "커머스", "쇼핑", "도소매"],
+    "서비스업": ["서비스업"],
+}
+
+MID_WORDS: dict[str, list[str]] = {
+    "한식": ["한식", "음식점"],
+    "중식": ["중식"],
+    "일식": ["일식"],
+    "양식": ["양식"],
+    "분식": ["분식"],
+    "카페·디저트": ["카페", "커피", "디저트", "베이커리"],
+    "주점": ["주점", "술집"],
+    "패스트푸드": ["패스트푸드", "버거", "치킨", "피자"],
+    "편의점·마트": ["편의점", "마트", "슈퍼"],
+    "식료품": ["식료품", "식품", "농산물", "수산물", "정육"],
+    "의류·잡화": ["패션", "의류", "잡화", "신발", "가방"],
+    "뷰티·건강": ["뷰티", "화장품", "코스메틱", "약국"],
+    "생활·취미": ["문구", "서점", "완구", "꽃", "반려"],
+    "가전·디지털": ["가전", "전자제품"],
+    "가구·인테리어": ["가구", "인테리어"],
+    "자동차·운송": ["자동차", "자전거"],
+    "미용": ["미용", "헤어", "네일", "뷰티"],
+    "세탁": ["세탁"],
+    "교육": ["학원", "교습"],
+    "운동·레저": ["운동", "헬스", "스포츠", "레저"],
+    "오락": ["오락", "게임", "노래방"],
+    "의료": ["의료", "병원", "의원"],
+    "자동차": ["자동차", "정비"],
+    "숙박": ["숙박", "관광", "게스트하우스"],
+}
+
+SMALL_BIZ_WORDS = ["소상공인", "자영업", "골목", "상권", "전통시장", "상점가"]
+
+
 class SearchScope(str, Enum):
     ALL = "all"
     TITLE = "title"
@@ -35,25 +71,21 @@ class SearchScope(str, Enum):
 
 _rows: list[dict] = []
 _fetched_at = 0.0
-_failed_at = 0.0
 _lock = asyncio.Lock()
 _refreshing: asyncio.Task | None = None
 
 
 async def _refresh() -> None:
-    global _rows, _fetched_at, _failed_at
+    global _rows, _fetched_at
     try:
         results = await collect_all()
     except CollectError:
-        _failed_at = time.monotonic()
         return
     rows = [row for source_rows in results.values() for row in source_rows]
-    if not rows:
-        _failed_at = time.monotonic()
-        return
-    _rows = rows
-    _fetched_at = time.monotonic()
-    log.info("지원사업 공고 %d건 로드", len(rows))
+    if rows:
+        _rows = rows
+        _fetched_at = time.monotonic()
+        log.info("지원사업 공고 %d건 로드", len(rows))
 
 
 async def load_programs() -> list[dict]:
@@ -63,11 +95,8 @@ async def load_programs() -> list[dict]:
             _refreshing = asyncio.create_task(_refresh())
         return _rows
     async with _lock:
-        if _rows:
-            return _rows
-        if _failed_at and time.monotonic() - _failed_at < RETRY_AFTER_SECONDS:
-            raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
-        await _refresh()
+        if not _rows:
+            await _refresh()
         if not _rows:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
         return _rows
@@ -114,7 +143,7 @@ OTHER_REGIONS = [
 
 
 def _in_seoul(row: dict) -> bool:
-    title = row["title"] or ""
+    title = row["title"]
     organization = row["organization"] or ""
     if any(name in title for name in OTHER_REGIONS):
         return False
@@ -123,15 +152,31 @@ def _in_seoul(row: dict) -> bool:
     return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
 
 
-def _relevance(row: dict, status_words: list[str], industry_words: list[str]) -> int:
+def _industry_hit(row: dict, specific_words: list[str], large_words: list[str]) -> bool:
+    title = _normalize(row["title"])
+    text = _normalize(" ".join(filter(None, [row["title"], row["summary"]])))
+    return any(w in text for w in specific_words) or any(w in title for w in large_words)
+
+
+def _relevance(row: dict, status_words: list[str], specific_words: list[str], large_words: list[str]) -> int:
     conditions = _normalize(" ".join(row["targets"] + row["career"]))
     text = _normalize(" ".join(filter(None, [row["title"], row["summary"]])))
     score = 0
-    if any(w in conditions or w in text for w in status_words):
+    if _industry_hit(row, specific_words, large_words):
+        score += 4
+    if any(w in text for w in SMALL_BIZ_WORDS):
         score += 2
-    if any(w in text for w in industry_words):
+    if any(w in conditions or w in text for w in status_words):
         score += 1
     return score
+
+
+def _industry_names(analysis) -> tuple[str | None, str | None, str | None]:
+    if analysis.input_industry_large and analysis.input_industry_mid:
+        return analysis.input_industry_large, analysis.input_industry_mid, analysis.input_industry_small
+    parts = (label_by_code(analysis.input_industry_small) or "").split(" > ")
+    parts += [""] * (3 - len(parts))
+    return parts[0] or None, parts[1] or None, parts[2] or None
 
 
 def _deadline_key(row: dict) -> tuple[bool, date]:
@@ -142,8 +187,7 @@ def _deadline_key(row: dict) -> tuple[bool, date]:
 def _tags(row: dict) -> list[str]:
     tags: list[str] = []
     for value in [*row["targets"], *row["career"], *row["regions"]]:
-        value = value.strip()
-        if value and value not in tags and len(value) <= 10:
+        if value not in tags and len(value) <= 10:
             tags.append(value)
         if len(tags) == 3:
             break
@@ -165,6 +209,7 @@ def _to_dto(row: dict) -> SupportProgramDTO:
         tags=_tags(row),
         regions=row["regions"],
         detail_url=row["detail_url"] or row["apply_url"],
+        matched=row.get("_matched", False),
     )
 
 
@@ -195,21 +240,21 @@ class SupportService:
         if analysis is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "분석 조건을 찾을 수 없습니다.")
 
-        status_words = [_normalize(w) for w in STATUS_WORDS.get(analysis.input_use_purpose or "", [])]
-        industry_words = [
+        status_words = STATUS_WORDS.get(analysis.input_use_purpose or "", [])
+        large, mid, small = _industry_names(analysis)
+        specific_words = [
             _normalize(w)
-            for value in (analysis.input_industry_mid, analysis.input_industry_small)
+            for value in (mid, small)
+            if value
             for w in value.replace("·", " ").split()
             if len(w.strip()) >= 2
         ]
+        specific_words += MID_WORDS.get(_normalize(mid), [])
+        large_words = LARGE_WORDS.get(large or "", [])
 
-        seoul = [r for r in rows if _in_seoul(r)]
-        scored = [(r, _relevance(r, status_words, industry_words)) for r in seoul]
-        matched = [(r, s) for r, s in scored if s > 0]
-        if not matched:
-            return seoul
-        matched.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [r for r, _ in matched]
+        scored = [(r, _relevance(r, status_words, specific_words, large_words)) for r in rows]
+        scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
+        return [{**r, "_matched": _industry_hit(r, specific_words, large_words)} for r, _ in scored]
 
 
 def get_support_service(
