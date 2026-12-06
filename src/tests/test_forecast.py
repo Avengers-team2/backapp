@@ -144,13 +144,13 @@ class ScoringTest(unittest.TestCase):
     def test_budget_scored_with_store_size(self):
         items = self._items(slots=["오전"], gender="여성")
         self.assertTrue(0 <= items["예산 대비 비용"]["점수"] <= 100)
-        self.assertIn("중규모 53㎡", items["예산 대비 비용"]["근거"])
+        self.assertIn("대략적인 예측", items["예산 대비 비용"]["근거"])
 
     def test_competition_and_stability_scored_with_basis(self):
         items = self._items()
         comp = items["경쟁 환경"]
         self.assertTrue(0 <= comp["점수"] <= 100)
-        self.assertIn("같은 업종 행정동", comp["근거"])
+        self.assertIn("같은 업종이 있는 다른 행정동", comp["근거"])
         stab = items["상권 안정성"]
         self.assertTrue(0 <= stab["점수"] <= 100)
         self.assertIn("서울 평균", stab["근거"])
@@ -202,7 +202,7 @@ class ScoringTest(unittest.TestCase):
         items = self._items(slots=["오전"], gender="여성", ages=["청년"])
         self.assertTrue(0 <= items["시간대 적합성"]["점수"] <= 100)
         self.assertTrue(0 <= items["고객층 적합성"]["점수"] <= 100)
-        self.assertIn("여성 청년", items["고객층 적합성"]["근거"])
+        self.assertIn("고르신 청년 손님", items["고객층 적합성"]["근거"])
         self.assertIn("오전", items["시간대 적합성"]["근거"])
 
     def test_total_score_is_weighted_average(self):
