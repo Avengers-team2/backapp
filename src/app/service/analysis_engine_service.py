@@ -43,7 +43,7 @@ MODEL_TAG = "model2_10"
 LIVE_DIR = APP_DIR / "data" / "analysis_result" / "live"
 
 # analysis 테이블에 저장하는 모델 버전 (30자 이내). 이 값이 다르면 옛 결과로 보고 다시 계산한다.
-MODEL_VERSION = "forecast-07c-v13"  # v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
+MODEL_VERSION = "forecast-07c-v14"  # v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
 
 # 점수 구간 기준. 팀이 정하기 전까지 비워 둔다. (항목별 몇 % 이상이면 몇 점인지)
 SCORE_CRITERIA: dict = {}
@@ -1100,14 +1100,13 @@ def sales_potential(repo: PredictionRepository, trdar: int, group: str, cond: Co
     mine = sums[trdar]
     top = _top_percent(sums, trdar)
     if neighbor_avg is None or neighbor_avg <= 0:
-        compare = "주변 같은 업종 상권 데이터 없음"
+        compare = "주변 같은 업종 가게의 실제 매출 데이터가 없어서 비교하지 못했습니다."
     else:
         diff = (mine / neighbor_avg - 1) * 100
-        direction = "높음" if diff >= 0 else "낮음"
-        compare = (f"주변 같은 업종 상권 실제 분기 매출 평균 {_won(neighbor_avg)}"
-                   f"({neighbor_basis or '주변'}) 대비 {abs(diff):.0f}% {direction}")
-    basis = (f"같은 업종 상권 {count}곳 중 상위 {top:.1f}%. "
-             f"이 상권 예측 매출 {_won(mine)}, {compare}")
+        compare = (f"주변 같은 업종 가게의 실제 분기 매출 평균은 {_won(neighbor_avg)}이고, "
+                   f"예측 매출은 그보다 {abs(diff):.0f}% {'높습니다' if diff >= 0 else '낮습니다'}. "
+                   f"비교 대상은 {neighbor_basis or '주변 상권'}입니다.")
+    basis = f"같은 업종 상권 {count}곳 중 상위 {top:.1f}%입니다. 이 상권의 예측 매출은 {_won(mine)}입니다. {compare}"
     return _item("매출 잠재력", _percentile_below(sums, trdar), basis)
 
 
@@ -1128,20 +1127,6 @@ def _top_text(shares: dict[str, float], label: str) -> str | None:
     return f"{top} {label} 비중이 가장 높습니다 ({share * 100:.1f}%)"
 
 
-def _share_item(name: str, shares: dict[int, float], trdar: int, label: str, chosen: bool,
-                all_selected: bool, breakdown_text: str | None, hint: str) -> dict:
-    """고르지 않았거나 전부 골랐으면 점수 없이 이 상권의 특성을 보여주고, 고르면 점수를 낸다."""
-    if not chosen or all_selected:
-        basis = breakdown_text
-        return _item(name, None, basis, hint)
-    if trdar not in shares:
-        return _item(name, None, None, "이 상권의 예측 데이터가 없습니다.")
-    mine = shares[trdar]
-    avg = sum(shares.values()) / len(shares)
-    basis = f"이 상권 예측 매출 중 {label} 비중 {mine * 100:.1f}%, 업종 평균 {avg * 100:.1f}%"
-    return _item(name, _percentile_below(shares, trdar), basis)
-
-
 def _profile_fit(area: dict[str, float], avg: dict[str, float]) -> float | None:
     """업종 평균 구성과 얼마나 비슷한지 (0~100). 100 = 완전히 같음."""
     if not area or not avg:
@@ -1151,14 +1136,69 @@ def _profile_fit(area: dict[str, float], avg: dict[str, float]) -> float | None:
     return (1 - gap) * 100
 
 
+OUT_OF_TARGET_WEIGHT = 0.3  # 고르지 않은 연령·성별 손님도 이 비율만큼 점수에 반영 (임시)
+AGE_BUCKET_COLS = {"10": "연령대_10_매출_금액", "20": "연령대_20_매출_금액", "30": "연령대_30_매출_금액",
+                   "40": "연령대_40_매출_금액", "50": "연령대_50_매출_금액", "60": "연령대_60_이상_매출_금액"}
+AGE_BUCKET_LABEL = {"10": "10대", "20": "20대", "30": "30대", "40": "40대", "50": "50대", "60": "60대 이상"}
+AGE_BUCKET_GROUP = {"10": "청년", "20": "청년", "30": "청년", "40": "중년", "50": "중년", "60": "장년"}
+CUSTOMER_GENDER_COLS = {"남성": "남성_매출_금액", "여성": "여성_매출_금액"}
+
+
+def _share_map(row: dict, cols: dict[str, str]) -> dict[str, float]:
+    """이 상권 한 행에서 항목별 손님 비중 (0~1). 합계가 0이면 빈 값."""
+    values = {key: float(row[column] or 0) for key, column in cols.items()}
+    total = sum(values.values())
+    return {key: value / total for key, value in values.items()} if total > 0 else {}
+
+
+def _customer_part(shares: dict[str, float], chosen: set[str], labels: dict[str, str],
+                   chosen_name: str) -> tuple[float, str]:
+    """고른 손님층이 얼마나 많은지로 점수(0~100)를 내고, 사람이 읽을 설명을 돌려준다.
+    고르지 않은 손님층도 OUT_OF_TARGET_WEIGHT만큼 점수에 반영한다 (0점이 되지 않도록)."""
+    inside = sum(share for key, share in shares.items() if key in chosen)
+    score = (inside + (1 - inside) * OUT_OF_TARGET_WEIGHT) * 100
+    ranked = sorted(shares.items(), key=lambda item: item[1], reverse=True)
+    top_key, top_share = ranked[0]
+    text = (f"고르신 {chosen_name} 손님은 이 상권 전체의 {inside * 100:.0f}%입니다. "
+            f"가장 많은 손님은 {labels[top_key]}({top_share * 100:.0f}%)")
+    text += "로, 고르신 대상과 잘 맞습니다." if top_key in chosen else "입니다."
+    outside = [(key, share) for key, share in ranked if key not in chosen]
+    if outside and outside[0][1] >= 0.15:
+        key, share = outside[0]
+        text += (f" {labels[key]}도 {share * 100:.0f}%로 많은데 타깃에서 빼셔서 점수가 낮아졌습니다. "
+                 f"{labels[key]}까지 함께 노리면 손님층이 넓어져 점수가 올라갈 수 있습니다.")
+    elif outside:
+        text += " 타깃 밖 손님은 적은 편이라, 지금 선택이 이 상권과 잘 맞습니다."
+    return score, text
+
+
 def customer_fit(repo: PredictionRepository, trdar: int, group: str, cond: Condition) -> dict:
-    """고른 성별·연령대의 손님 비중을 상권끼리 비교한다.
+    """고른 성별·연령대의 손님 비중으로 점수를 낸다 (상권의 실제 연령대·성별 분포 기준).
     고르지 않았거나 전부 고르면, 이 상권의 손님 구성이 업종 평균과 얼마나 비슷한지로 점수를 낸다."""
     name = "고객층 적합성"
-    all_selected = set(cond.genders) == {"남성", "여성"} and set(cond.ages) == {"청년", "중년", "장년"}
-    if cond.customer_chosen and not all_selected:
-        shares = repo.group_customer_shares(group, cond.genders, cond.ages)
-        return _share_item(name, shares, trdar, cond.customer_label, True, False, None, "")
+    gender_chosen = set(cond.genders) != {"남성", "여성"}
+    age_chosen = set(cond.ages) != {"청년", "중년", "장년"}
+    if gender_chosen or age_chosen:
+        row = _latest_rows().get((str(trdar), group))
+        if row is None:
+            return _item(name, None, None, "이 상권의 손님 연령·성별 데이터가 없습니다.")
+        scores, texts = [], []
+        if gender_chosen:
+            shares = _share_map(row, CUSTOMER_GENDER_COLS)
+            if shares:
+                score, text = _customer_part(shares, set(cond.genders), {k: k for k in CUSTOMER_GENDER_COLS}, " · ".join(cond.genders))
+                scores.append(score)
+                texts.append(text)
+        if age_chosen:
+            shares = _share_map(row, AGE_BUCKET_COLS)
+            if shares:
+                chosen = {bucket for bucket, age_group in AGE_BUCKET_GROUP.items() if age_group in cond.ages}
+                score, text = _customer_part(shares, chosen, AGE_BUCKET_LABEL, " · ".join(cond.ages))
+                scores.append(score)
+                texts.append(text)
+        if not scores:
+            return _item(name, None, None, "이 상권의 손님 연령·성별 데이터가 없습니다.")
+        return _item(name, sum(scores) / len(scores), " ".join(texts))
 
     gender = repo.area_breakdown(trdar, group, "성별")
     age = repo.area_breakdown(trdar, group, "연령대")
@@ -1198,9 +1238,10 @@ def time_fit(context_data: ContextData | None, trdar: int, group: str, cond: Con
         return _item(name, None, None, "이 상권의 시간대별 유동인구 데이터가 없습니다.")
     mine = values[key]
     label = "+".join(chosen) if cond.slots_chosen and set(cond.slots) != set(all_slots) else "하루 전체"
-    basis = (f"{label} 평균 유동인구 {mine:,.0f}명, 같은 업종 상권 중 "
-             f"{_percentile_below(values, key):.1f}%보다 많음")
-    return _item(name, _percentile_below(values, key), basis)
+    crowd_pct = _percentile_below(values, key)
+    busy = "사람이 많이 다니는 편이라 이 시간대 장사에 유리합니다." if crowd_pct >= 50 else "사람이 적게 다니는 편이라 이 시간대 매출을 기대하기 어렵습니다."
+    basis = f"{label} 평균 유동인구는 {mine:,.0f}명입니다. 같은 업종 상권 중 {crowd_pct:.0f}%보다 많아서 {busy}"
+    return _item(name, crowd_pct, basis)
 
 # 업종별 설비 추가 금액 (원). 데이터 없음 → 전부 0원. 팀에서 금액이 오면 여기만 채운다.
 EQUIPMENT_EXTRA_WON: dict[str, int] = {}
@@ -1210,9 +1251,9 @@ OPERATING_MONTHS = 3  # 초기 운영 자금 = 월 임대료 × 3개월 (임시)
 BUDGET_POINTS = ((0.7, 0.0), (1.0, 70.0), (1.3, 90.0))
 
 
-def _budget_score(ratio: float) -> float:
-    """기준점 사이를 부드럽게 잇는다 (각 기준점에서 기울기 0 → 꺾이는 점이 없음). 기준점 값은 BUDGET_POINTS."""
-    anchor_points = BUDGET_POINTS
+def _ratio_score(ratio: float, anchor_points=BUDGET_POINTS) -> float:
+    """비율을 점수로 바꾼다. 기준점 사이를 부드럽게 잇는다 (각 기준점에서 기울기 0 → 꺾이는 점이 없음).
+    anchor_points: (비율, 점수) 목록. 예산 기본값은 BUDGET_POINTS."""
     if ratio <= anchor_points[0][0]:
         return anchor_points[0][1]
     for (start_ratio, start_score), (end_ratio, end_score) in zip(anchor_points, anchor_points[1:]):
@@ -1257,24 +1298,16 @@ def budget_fit(context_data: ContextData | None, trdar: int, group: str, budget_
     operating = area.dong_rent * OPERATING_MONTHS
     cost = deposit + interior + right_fee + equipment + operating
     ratio = budget_max / cost
-    score = _budget_score(ratio)
+    score = _ratio_score(ratio)
 
     def manwon_text(amount_won: float) -> str:
         """10만 원 단위로 줄여서 '약 N만원' 형태로 쓴다"""
         return f"약 {round(amount_won / 100_000) * 10:,}만원"
 
-    ratio_percent = round(ratio * 100)
-    if ratio >= 1.0:
-        verdict = f"약 {round((ratio - 1) * 100)}% 여유가 있습니다."
-    else:
-        verdict = f"약 {round((1 - ratio) * 100)}% 부족합니다."
-    parts = [f"보증금 {manwon_text(deposit)}(12개월)", f"인테리어 {manwon_text(interior)}({store_size}규모 {size_m2}㎡)",
-             f"권리금 {manwon_text(right_fee)}", f"초기 운영 자금 {manwon_text(operating)}(3개월)"]
-    if equipment:
-        parts.insert(2, f"설비 {manwon_text(equipment)}")
-    basis = (f"입력하신 예산 {manwon_text(budget_max)}은 이 지역 평균 데이터 기준 필요 자금"
-             f"(보증금, 권리금, 인테리어, 초기 운영 자금 포함, {manwon_text(cost)})의 약 {ratio_percent}%입니다. {verdict} "
-             f"(내역: {' + '.join(parts)})")
+    verdict = "예산이 필요한 금액보다 여유가 있습니다." if ratio >= 1.0 else "예산이 필요한 금액보다 부족합니다."
+    basis = (f"이 지역 평균을 바탕으로 한 대략적인 예측으로, 창업에 필요한 돈은 약 {manwon_text(cost)}로 보고 있습니다. "
+             f"입력하신 예산은 {manwon_text(budget_max)}이라 {verdict} "
+             f"다만 초기 자금에 들어가는 비용은 가게마다 차이가 커서 실제와 다를 수 있으니, 견적을 직접 확인해 보시기 바랍니다.")
     return _item(name, score, basis)
 
 
@@ -1294,8 +1327,14 @@ def competition(context_data: ContextData | None, trdar: int, group: str) -> dic
     mine = counts[dong]
     below = _percentile_below(counts, dong)  # 나보다 점포가 적은 행정동 비율
     base = 100 - below
-    basis = (f"비슷한 업종 점포 {mine}개, 같은 업종 행정동 중 {below:.1f}%보다 많음 "
-             f"(기본 점수 {base:.1f}점 = 100 - {below:.1f})")
+    if below >= 50:
+        basis = (f"선택한 상권이 속한 행정동에는 비슷한 업종의 점포가 {mine}개 있습니다. "
+                 f"같은 업종이 있는 다른 행정동과 비교하면 점포가 많은 편입니다. "
+                 f"주변에 같은 업종이 많으면 손님을 나눠 가져야 하므로, 경쟁이 힘들 수 있습니다.")
+    else:
+        basis = (f"선택한 상권이 속한 행정동에는 비슷한 업종의 점포가 {mine}개 있습니다. "
+                 f"같은 업종이 있는 다른 행정동과 비교하면 점포가 적은 편입니다. "
+                 f"경쟁 부담이 상대적으로 작아, 자리를 잡기 수월할 수 있습니다.")
     return _item(name, base, basis)
 
 
@@ -1307,14 +1346,16 @@ def stability(context_data: ContextData | None, trdar: int, group: str) -> dict:
     area = context_data.by_area_group.get((str(trdar), group))
     if area is None or area.operate_months is None or area.close_months is None:
         return _item(name, None, None, "이 상권의 운영·폐업 영업 개월 데이터가 없습니다.")
-    operate = {area_code: area.operate_months for (area_code, item_group), area in context_data.by_area_group.items()
-               if item_group == group and area.operate_months is not None}
-    if str(trdar) not in operate:
-        return _item(name, None, None, "같은 업종 상권의 운영 개월 데이터가 없습니다.")
-    key = str(trdar)
-    basis = (f"운영 평균 {area.operate_months:.1f}개월 (서울 평균 {area.seoul_operate_months:.1f}개월), "
-             f"폐업 평균 {area.close_months:.1f}개월 (서울 평균 {area.seoul_close_months:.1f}개월)")
-    return _item(name, _percentile_below(operate, key), basis)
+    op_ratio = area.operate_months / area.seoul_operate_months
+    close_ratio = area.close_months / area.seoul_close_months
+    ratio = (op_ratio + close_ratio) / 2  # 서울 평균을 1로 본 운영·폐업 기간 비율의 평균
+    basis = (f"이 상권 가게들은 평균 {area.operate_months:.0f}개월 운영됐습니다. 서울 평균 {area.seoul_operate_months:.0f}개월보다 "
+             f"{'깁니다' if op_ratio >= 1 else '짧은 편입니다'}. "
+             f"문을 닫은 가게는 평균 {area.close_months:.0f}개월 만에 닫혀서, 서울 평균 {area.seoul_close_months:.0f}개월보다 "
+             f"{'오래 버틴 편입니다' if close_ratio >= 1 else '빨리 닫히는 편입니다'}. ")
+    basis += ("가게가 오래 유지되는 상권이라 비교적 안정적입니다." if ratio >= 1
+              else "가게 교체가 잦은 상권이라, 처음 자리 잡을 때 가격과 홍보 전략이 특히 중요합니다.")
+    return _item(name, _ratio_score(ratio), basis)
 
 
 def evaluate_items(repo: PredictionRepository, trdar: int, industry: str, group: str, cond: Condition,
@@ -1350,8 +1391,8 @@ def _apply_demand_boost(items: list[dict], predicted: float | None, neighbor_avg
     bonus = min(DEMAND_BOOST_MAX, gap * DEMAND_BOOST_MAX)
     base = comp["점수"]
     comp["점수"] = round(min(100.0, base + bonus), 1)
-    comp["근거"] = (f"{comp['근거']}. 수요 보정: 주변 같은 업종 실제 매출 평균이 예측 매출보다 높아 "
-                    f"+{bonus:.1f}점 (기본 {base:.1f}점 + 보정 {bonus:.1f}점 = {comp['점수']:.1f}점)")
+    comp["근거"] = (f"{comp['근거'].rstrip('. ')}. 주변 같은 업종 가게의 실제 매출이 예측 매출보다 높아서, "
+                    f"수요가 충분한 상권으로 보고 점수를 보정했습니다.")
 
 
 # 주변 경쟁이 심하면 깎는다. 경쟁 점수 0점이면 감점 최대, 100점이면 감점 없음 (기준 숫자, 팀 확정 전)
@@ -1364,23 +1405,18 @@ def _apply_competition(items: list[dict], sales_above_avg: bool) -> list[dict]:
     if comp_item["점수"] is None:
         return items
     comp = comp_item["점수"]
-    rules = [("시간대 적합성", MAX_TIME_PENALTY, "주변 경쟁 반영")]
+    rules = [("시간대 적합성", MAX_TIME_PENALTY,
+              "같은 행정동에 같은 업종 점포가 많아 이 시간대의 유동 인구를 나눠 갖게 되므로, 실제로 기대할 수 있는 손님은 더 적을 수 있습니다")]
     if sales_above_avg:
         rules.append(("매출 잠재력", MAX_SALES_PENALTY,
-                      "예상매출은 주변 평균 이상이지만 주변 경쟁 반영(이미 자리 잡은 같은 업종이 많음)"))
-    applied = []
+                      "예측 매출은 주변 평균보다 높지만, 같은 행정동 경쟁 점포가 손님을 나눠 가져서 실제 매출은 예측보다 낮을 수 있습니다"))
     for name, max_penalty, reason in rules:
         item = next(item for item in items if item["항목"] == name)
         if item["점수"] is None:
             continue
-        raw_score = item["점수"]
         factor = 1 - max_penalty * (1 - comp / 100)
-        item["점수"] = round(raw_score * factor, 1)
-        item["근거"] = (f"{item['근거']}. {reason}: 경쟁 점수 {comp:.1f}점에 따라 "
-                        f"{(1 - factor) * 100:.0f}% 감점 (감점 전 {raw_score:.1f}점)")
-        applied.append(f"{name} {(1 - factor) * 100:.0f}% 감점")
-    if applied:
-        comp_item["근거"] = f"{comp_item['근거']}. 이 경쟁 점수로 인한 감점: {', '.join(applied)}"
+        item["점수"] = round(item["점수"] * factor, 1)
+        item["근거"] = f"{item['근거'].rstrip('. ')}. {reason}."
     return items
 
 
