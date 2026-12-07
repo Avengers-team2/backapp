@@ -90,7 +90,7 @@ class UserCreateDTO(BaseModel):
 # 회원정보 수정 요청 DTO (보낸 값만 수정)
 class UserUpdateDTO(BaseModel):
     user_name: str | None = None
-    user_password: str | None = None
+    # 비밀번호는 여기서 못 바꿈 → PUT /users/me/password (현재 비밀번호 확인)
     user_sex: str | None = None
     user_nickname: str | None = None
     user_birth: date | None = None
@@ -132,3 +132,9 @@ class UserResponseDTO(BaseModel):
 class WithdrawRequestDTO(BaseModel):
     code: str | None = Field(default=None, min_length=6, max_length=6)  # 소셜 회원: 메일로 받은 인증번호
     password: str | None = None                                        # 일반 회원: 비밀번호
+
+
+# 비밀번호 변경 (PUT /users/me/password)
+class PasswordChangeRequestDTO(BaseModel):
+    current_password: str = Field(min_length=1)  # 현재 비밀번호 (확인용)
+    new_password: str = Field(min_length=8)      # 새 비밀번호 (규칙은 프론트와 같게 8자 이상)

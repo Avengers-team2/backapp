@@ -144,9 +144,6 @@ class UserService:
         # exclude_unset=True: 값이 오지 않은 컬럼은 제외
         update_data = user.model_dump(exclude_unset=True)
 
-        if update_data.get("user_password"):
-            update_data["user_password"] = get_password_hash(update_data["user_password"])
-
         # 수정 시간 갱신
         update_data["user_updated_at"] = datetime.now(timezone.utc)
 
