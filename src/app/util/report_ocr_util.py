@@ -17,8 +17,10 @@ from pypdf import PdfReader
 
 N_MIN_CHARS = 30            # 글자(공백 제외)가 이보다 적은 페이지는 글자 없는 페이지로 본다
 MIN_IMAGE_SIDE = 100        # 이보다 작은 이미지는 OCR 하지 않는다
-UPSCALE_MAX_SIDE = 2000     # 긴 변이 이 값 이하인 이미지만 2배 확대
-UPSCALE_CANVAS = 5200       # 2배 확대한 이미지가 다시 줄어들지 않게 EasyOCR canvas_size 를 키움
+SMALL_IMAGE_SIDE = 300      # 글자가 충분한 페이지에서는 짧은 변이 이보다 작은 이미지(로고·아이콘 등)를 OCR 하지 않는다
+                            #   (글자가 거의 없는 스캔본·캡처 페이지는 그대로 모두 읽는다)
+UPSCALE_MAX_SIDE = 1200     # 긴 변이 이 값 이하인 이미지만 2배 확대 (기존 2000 → 1200: 큰 이미지는 확대 없이도 읽혀서 시간만 듦)
+DEFAULT_CANVAS = 2560       # 확대하지 않는 이미지의 EasyOCR canvas_size (이보다 큰 이미지는 이 크기로 줄여서 읽음)
 COLON_LABEL_MAX = 20
 INDENT_RATIO = 0.5
 SHORT_LEN = 20
@@ -136,10 +138,10 @@ def _is_amount_line(t: str) -> bool:
 def ocr_image_lines(pil: Image.Image, page_has_text: bool) -> list[str]:
     im = pil.convert("RGB")
     scale = 2 if max(im.size) <= UPSCALE_MAX_SIDE else 1
-    canvas = 2560
+    canvas = DEFAULT_CANVAS
     if scale == 2:
         im = im.resize((im.width * 2, im.height * 2), Image.LANCZOS)
-        canvas = UPSCALE_CANVAS
+        canvas = max(im.size)   # 확대한 이미지 크기에 맞춤 (다시 줄어들지 않게)
 
     boxes = _get_reader().readtext(np.array(im), detail=1, paragraph=False, canvas_size=canvas)
     if scale == 2:  # 좌표를 원본 이미지 기준으로 되돌린다
@@ -233,6 +235,8 @@ def _page_text_with_ocr(page) -> str:
             continue   # 꺼낼 수 없는 이미지 형식은 건너뜀
         if min(pil.size) < MIN_IMAGE_SIDE:
             continue
+        if page_has_text and min(pil.size) < SMALL_IMAGE_SIDE:
+            continue   # 글자 있는 페이지의 로고·아이콘 등 작은 이미지는 건너뜀
         lines = ocr_image_lines(pil, page_has_text)
         if lines:
             blocks.append((before, lines))

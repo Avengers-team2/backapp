@@ -9,6 +9,7 @@ import unicodedata
 import uuid
 from datetime import datetime
 
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from fastapi import Depends, HTTPException, UploadFile, status
 
 from app.enum.report_enum import ReportStatus
@@ -21,7 +22,7 @@ from app.repository.report_job_repository import ReportJobRepository, get_report
 from app.schema.common_schema import PageResponseDTO
 from app.schema.report_compare_schema import AreaCompareRow, AreaComparison, AreaCompareHighlight, AreaCompareInsight
 from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
-from app.service.report_ai_service import analyze_report
+from app.service.report_ai_service import analyze_report, looks_like_business_plan
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_area_compare_util import build_detail_comparison
 from app.util.report_analysis_util import analysis_summary, industry_name
@@ -154,6 +155,12 @@ class ReportJobService:
         content = await obj["Body"].read()
         text = await asyncio.to_thread(extract_report_text, content, job.report_job_file_type)
 
+        # 사업계획서인지 먼저 본다. 글자를 못 읽었거나 사업계획서가 아니면 상권 비교(지역·업종 안내)를 하지 않고,
+        # 바로 이어지는 검토 단계에서 '사업계획서가 아님' 안내가 뜨게 한다.
+        if not has_enough_text(text) or not looks_like_business_plan(text):
+            log.info("[검토 시작] 사업계획서가 아니거나 글자를 읽지 못해 상권 비교를 건너뜀 job=%s", job.report_job_id)
+            return []
+
         judgment = judge_area(
             text,
             analysis_gu=area["gu"] if area else "",
@@ -252,7 +259,7 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             result = await analyze_with_retry(text)
 
             if result.llm.status == "UNAVAILABLE":
-                raise ReviewFailed(f"{result.llm.unavailable_reason} {result.llm.guide}".strip()
+                raise ReviewFailed(f"{result.llm.unavailable_reason}\n{result.llm.guide}".strip()   # 사유와 안내는 줄을 나눠 보여 준다
                                    or "사업계획서로 검토할 수 없는 문서입니다.")
 
             # 3단계: 검토 결과 정리 → 상권 비교·재무 적합성 계산 → 검토 보고서 PDF 만들기 → S3 저장 → report_export 기록
@@ -286,6 +293,7 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             await repo.update_status(report_job_id, ReportStatus.FAILED, str(e))
 
         except Exception as e:
+            print(f"[REPORT_FAIL] job={report_job_id} {type(e).__name__}: {e}")
             traceback.print_exc()   # 원인은 서버 터미널에서 확인
             await db.rollback()
             await repo.update_status(report_job_id, ReportStatus.FAILED, failure_message(e))
@@ -440,6 +448,10 @@ def failure_message(e: Exception) -> str:
         return "오늘 AI 검토 사용량을 모두 사용했어요. 내일 다시 시도해 주세요."
     if is_gemini_busy(e):
         return "지금 AI 서버에 요청이 몰려 있어요. 잠시 후 '다시 검토하기'를 눌러 주세요."
+    if isinstance(e, (FileNotFoundError, OSError)) or (isinstance(e, RuntimeError) and "PARAGRAPH_MODEL_DIR" in str(e)):
+        return "검토 모델을 불러오지 못했습니다. 관리자에게 문의해 주세요."
+    if isinstance(e, (ProgrammingError, DBAPIError)):
+        return "데이터 저장 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
     return "AI 응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 

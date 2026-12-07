@@ -28,6 +28,8 @@ def _load():
     model_dir = os.getenv("PARAGRAPH_MODEL_DIR")
     if not model_dir:
         raise RuntimeError("PARAGRAPH_MODEL_DIR가 없습니다")
+    if not Path(model_dir).is_dir():
+        raise RuntimeError(f"PARAGRAPH_MODEL_DIR 폴더가 없습니다: {model_dir}")
 
     _tokenizer = AutoTokenizer.from_pretrained(model_dir)
     _model = AutoModelForSequenceClassification.from_pretrained(model_dir)
@@ -82,8 +84,22 @@ def _tfidf_probs(paragraphs: list[str]) -> tuple[list[str], np.ndarray]:
 # ─────────────────────────────────────────
 # 예측: RoBERTa exp4 단독
 # ─────────────────────────────────────────
+_fallback_warned = False
+
+
 def predict_paragraphs(paragraphs: list[str]) -> list[tuple[str, float]]:
-    labels, probs = _roberta_probs(paragraphs)
+    global _fallback_warned
+    # RoBERTa 모델을 불러오지 못하면(폴더 없음 등) TF-IDF 모델로 대신한다. 두 모델의 라벨·반환 형식은 같다.
+    try:
+        _load()
+        use_roberta = True
+    except Exception as e:
+        use_roberta = False
+        if not _fallback_warned:
+            _fallback_warned = True
+            print(f"[REPORT_WARN] RoBERTa 모델을 찾지 못해 TF-IDF 모델로 대신합니다 ({type(e).__name__})")
+
+    labels, probs = _roberta_probs(paragraphs) if use_roberta else _tfidf_probs(paragraphs)
     best_ids = probs.argmax(axis=1)
 
     results = []
