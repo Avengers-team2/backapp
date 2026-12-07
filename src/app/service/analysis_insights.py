@@ -53,6 +53,11 @@ def _read(path: Path, extra_str: tuple[str, ...] = ()) -> pd.DataFrame:
 def latest() -> pd.DataFrame:
     df = _read(LATEST_CSV)
     df["구코드"] = df["행정동_코드"].str[:5]
+    # 개업률·폐업률 = 개업(폐업) 점포 수 ÷ 같은 업종 점포 수 × 100, 소수점 한 자리.
+    # (원본 CSV의 개업_률·폐업_률은 유사 업종 점포 수를 분모로 정수로 반올림된 값이라 쓰지 않는다)
+    stores = df["점포_수"].replace(0, np.nan)
+    df["개업률_동종"] = (df["개업_점포_수"] / stores * 100).round(1)
+    df["폐업률_동종"] = (df["폐업_점포_수"] / stores * 100).round(1)
     return df
 
 
@@ -86,8 +91,8 @@ def area_industries(trdar_cd: str, my_industry_cd: str) -> dict | None:
             "front_industry": None,
             "store_count": int(r["점포_수"]),
             "share": _safe_div(r["점포_수"], total),
-            "open_rate": float(r["개업_률"]),
-            "close_rate": float(r["폐업_률"]),
+            "open_rate": _num(r["개업률_동종"]),
+            "close_rate": _num(r["폐업률_동종"]),
             "franchise_count": int(r["프랜차이즈_점포_수"]),
             "franchise_ratio": _safe_div(r["프랜차이즈_점포_수"], r["점포_수"]),
             "has_sales_data": True,
@@ -133,8 +138,8 @@ def area_compare(trdar_cd: str, industry_cd: str) -> dict | None:
             "매출": df["당월_매출_금액"].mean() if len(df) else None,
             "점포당 매출": (df["당월_매출_금액"] / df["점포_수"].replace(0, np.nan)).mean() if len(df) else None,
             "점포 수": df["점포_수"].mean() if len(df) else None,
-            "폐업률": df["폐업_률"].mean() if len(df) else None,
-            "개업률": df["개업_률"].mean() if len(df) else None,
+            "폐업률": df["폐업률_동종"].mean() if len(df) else None,
+            "개업률": df["개업률_동종"].mean() if len(df) else None,
             "유동인구": df["총_유동인구_수"].mean() if len(df) else None,
         }
 
@@ -142,8 +147,8 @@ def area_compare(trdar_cd: str, industry_cd: str) -> dict | None:
         "매출": float(mine["당월_매출_금액"]),
         "점포당 매출": _safe_div(mine["당월_매출_금액"], mine["점포_수"]),
         "점포 수": float(mine["점포_수"]),
-        "폐업률": float(mine["폐업_률"]),
-        "개업률": float(mine["개업_률"]),
+        "폐업률": _num(mine["폐업률_동종"]),
+        "개업률": _num(mine["개업률_동종"]),
         "유동인구": float(mine["총_유동인구_수"]),
     }
     gu_m, seoul_m = metrics(same_gu), metrics(same_ind)

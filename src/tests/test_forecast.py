@@ -1,6 +1,6 @@
 """상권 매출 예측 테스트 (표준 unittest, 실행: src 폴더에서 python -m unittest discover -s tests -v)
 
-모델 파일(src/app/weights/final_model2_10.pth)과 상권 데이터(PostgreSQL)를 읽는다.
+모델 파일(src/app/weights/final_model4_15.pth)과 상권 데이터(PostgreSQL)를 읽는다.
 예측 표는 업종별로 모델이 만들어 둔 파일(src/app/data/analysis_result/live/)을 쓴다.
 """
 import unittest
@@ -23,7 +23,7 @@ from app.service.analysis_engine_service import (
 
 TEST_AREA = 3120153          # 테스트 기준 상권
 TEST_INDUSTRY = "CS300009"   # 식료품편의점 묶음 (청과상)
-EXPECTED_TOTAL = 12_364_668_124  # 최종모델2 예측 합계 (168개 조합 전체, 합계가 0 미만이면 0)
+EXPECTED_TOTAL = 19_702_847_668  # 최종모델4·15 예측 합계 (168개 조합 전체, 합계가 0 미만이면 0)
 _MODEL = None
 
 
@@ -120,7 +120,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(len(model.feature_names), 23)
         self.assertEqual(len(model.categories), 63)
         self.assertIn(TEST_INDUSTRY, model.categories)
-        self.assertEqual(model.tree_limit, 925)
+        self.assertEqual(model.tree_limit, 1446)
 
     def test_area_without_features_says_no_data(self):
         cond = build_condition([], [], "상관없음", "상관없음")

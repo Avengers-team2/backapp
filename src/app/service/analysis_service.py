@@ -56,7 +56,7 @@ def _load_context_or_none():
 
 
 def _load_model_or_none():
-    """최종모델2 (final_model2_10.pth). 파일이 없거나 깨졌으면 None."""
+    """최종모델4·15 (final_model4_15.pth). 파일이 없거나 깨졌으면 None."""
     from app.service.analysis_engine_service import load_model
     try:
         return load_model()
