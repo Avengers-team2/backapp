@@ -4,12 +4,13 @@ from fastapi import APIRouter, Query, Depends, HTTPException, UploadFile, File, 
 from app.service.user_service import get_user_service, UserService
 from app.service.s3_service import get_s3_service, S3Service
 from app.schema.user_schema import (
-    UserCreateDTO, UserClaimDTO, UserUpdateDTO, WithdrawRequestDTO
+    UserCreateDTO, UserClaimDTO, UserUpdateDTO, WithdrawRequestDTO, PasswordChangeRequestDTO
 )
 from app.repository.redis_repository import RedisRepository, get_redis_repository
 from app.repository.user_repository import UserRepository, get_user_repository
 from app.util.mail_util import send_mail
-from app.util.security_util import verify_password
+from app.util.security_util import get_password_hash, verify_password
+from datetime import datetime, timezone
 from app.schema.s3_schema import ImageUploadResponseDTO, FileUploadResponseDTO
 from app.enum.s3_enum import S3Folder
 from app.schema.common_schema import ApiResponseDTO
@@ -174,6 +175,36 @@ async def update_user(
         success=True,
         message="회원 정보 업데이트 완료",
         data=updated_user
+    )
+
+
+# ===== 비밀번호 변경 (현재 비밀번호 확인 후) =====
+@router.put(
+    "/me/password",
+    summary="비밀번호 변경 (현재 비밀번호 확인)",
+    response_model=ApiResponseDTO
+)
+async def change_password(
+    request: PasswordChangeRequestDTO,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    user_repo: UserRepository = Depends(get_user_repository),
+):
+    # 소셜 로그인 회원은 비밀번호가 없음
+    if current_user.user_provider != UserProvider.LOCAL:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "소셜 로그인 회원은 비밀번호를 바꿀 수 없어요.")
+
+    user = await user_repo.find_user_by_id(current_user.user_id)
+    if user is None or not user.user_password or not verify_password(request.current_password, user.user_password):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "현재 비밀번호가 맞지 않아요.")
+
+    await user_repo.update_user(current_user.user_id, {
+        "user_password": get_password_hash(request.new_password),
+        "user_updated_at": datetime.now(timezone.utc),
+    })
+
+    return ApiResponseDTO(
+        success=True,
+        message="비밀번호 변경 완료"
     )
 
 
