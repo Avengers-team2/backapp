@@ -1,4 +1,6 @@
 import asyncio
+import os
+from pathlib import Path
 from fastapi import FastAPI
 from app.security.cors import setup_cors
 from app.security.security_headers import set_up_security
@@ -34,8 +36,7 @@ from app.api import (
     post_report_api,
     admin_post_api,
     admin_payment_api,
-    admin_sanction_api,
-    withdraw_api
+    admin_sanction_api
 )
 
 async def preload_ocr_reader():
@@ -46,9 +47,39 @@ async def preload_ocr_reader():
     except Exception as e:
         print(f"OCR 모델 미리 불러오기 실패(검토 때 다시 시도): {e}")
 
+def startup_check() -> None:
+    """필수 설정·모델 파일을 점검해 빠진 것은 경고만 출력한다 (서버는 계속 켜짐, 키 값은 출력하지 않음)."""
+    app_dir = Path(__file__).resolve().parent / "app"
+    tag = "[STARTUP CHECK]"
+
+    mode = os.getenv("REVIEW_MODE")
+    if mode == "model":
+        print(f"{tag} REVIEW_MODE: model (문단 분류 모델로 검토)")
+    else:
+        print(f"{tag} REVIEW_MODE: {mode or '없음'} → Gemini로 검토합니다 (모델 모드는 REVIEW_MODE=model)")
+
+    model_dir = os.getenv("PARAGRAPH_MODEL_DIR")
+    if model_dir and Path(model_dir).is_dir():
+        print(f"{tag} PARAGRAPH_MODEL_DIR: 있음")
+    else:
+        print(f"{tag} PARAGRAPH_MODEL_DIR: 없음 → TF-IDF 모델로 대신 동작합니다")
+
+    weights = Path(os.getenv("FORECAST_MODEL_PATH", app_dir / "weights" / "final_model2_10.pth"))
+    if weights.is_file():
+        print(f"{tag} weights/final_model2_10.pth: 있음")
+    else:
+        print(f"{tag} weights/final_model2_10.pth: 없음 → 매출 예측 기능을 쓸 수 없습니다")
+
+    for key in ("GEMINI_API_KEY", "GEMINI_MODEL"):
+        if os.getenv(key):
+            print(f"{tag} {key}: 있음")
+        else:
+            print(f"{tag} {key}: 없음 → Gemini 검토(REVIEW_MODE가 model이 아닐 때)가 실패합니다")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    startup_check()
     # 비동기 연결
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -91,7 +122,6 @@ set_up_security(app)
 def health_check():
     return {"message": "Hello World"}
 
-
 app.include_router(user_api.router, prefix="/users", tags=["users"])
 app.include_router(analysis_api.router, prefix="/analyses", tags=["analysis"])
 app.include_router(report_api.router, prefix="/reports", tags=["report"])
@@ -113,4 +143,3 @@ app.include_router(post_report_api.router, prefix="/post", tags=["posts"])
 app.include_router(admin_post_api.router, prefix="/admin/posts", tags=["admin"])
 app.include_router(admin_payment_api.router, prefix="/admin/payments", tags=["admin"])
 app.include_router(admin_sanction_api.router, prefix="/admin/sanctions", tags=["admin"])
-app.include_router(withdraw_api.router, prefix="/withdraw", tags=["users"])
