@@ -35,15 +35,15 @@ APP_DIR = Path(__file__).resolve().parents[1]  # src/app (이 파일은 app/serv
 # 예측표 DB (SQLite, 테이블 조합_예측)
 PREDICTION_TABLE = "조합_예측"
 
-# 모델 파일 (최종모델2, 소분류 63개 버전). torch 로 저장된 dict 안에 XGBoost 모델 바이트가 들어 있다.
-MODEL_PATH = Path(os.getenv("FORECAST_MODEL_PATH", APP_DIR / "weights" / "final_model2_10.pth"))
-MODEL_TAG = "model2_10"
+# 모델 파일 (최종모델4·15: 소분류 63개, 최근 분기 가중치 학습). torch 로 저장된 dict 안에 XGBoost 모델 바이트가 들어 있다.
+MODEL_PATH = Path(os.getenv("FORECAST_MODEL_PATH", APP_DIR / "weights" / "final_model4_15.pth"))
+MODEL_TAG = "model4_15"
 
 # 업종별 예측 표를 저장하는 폴더 (모델이 바뀌면 MODEL_TAG 를 바꾼다)
 LIVE_DIR = APP_DIR / "data" / "analysis_result" / "live"
 
 # analysis 테이블에 저장하는 모델 버전 (30자 이내). 이 값이 다르면 옛 결과로 보고 다시 계산한다.
-MODEL_VERSION = "forecast-07c-v14"  # v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
+MODEL_VERSION = "forecast-07c-v18"  # v18: 정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
 
 # 점수 구간 기준. 팀이 정하기 전까지 비워 둔다. (항목별 몇 % 이상이면 몇 점인지)
 SCORE_CRITERIA: dict = {}
@@ -414,12 +414,14 @@ def load_context() -> ContextData:
 
     from app.infrastructure.postgresql import POSTGRESQL_DATABASE_URL
     from app.model.area_context_model import AreaContextStat, RightsPremiumStat
+    from app.model.area_industry_stat_model import AreaIndustryStat
 
     engine = create_engine(POSTGRESQL_DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg"))
     try:
         with engine.connect() as conn:
             rows = [dict(row._mapping) for row in conn.execute(select(AreaContextStat))]
             rights = [dict(row._mapping) for row in conn.execute(select(RightsPremiumStat))]
+            industry_stats = [dict(row._mapping) for row in conn.execute(select(AreaIndustryStat))]
     finally:
         engine.dispose()
 
@@ -435,6 +437,15 @@ def load_context() -> ContextData:
                     "traffic_dawn", "traffic_morning", "traffic_afternoon", "traffic_evening"):
             row[key] = _num(row[key])
         row["area_m2"] = float(row["area_m2"])
+    # 개업률·폐업률 = 개업(폐업) 점포 수 ÷ 점포 수 × 100 (같은 상권·업종·분기의 실제 개수로 직접 계산)
+    stat_by_key = {
+        (str(s["trdar_cd"]), s["industry_code"], str(s["base_quarter"]).strip()): s for s in industry_stats
+    }
+    for row in rows:
+        stat = stat_by_key.get((str(row["trdar_cd"]), row["industry_code"], str(row["base_quarter"]).strip()))
+        stores = stat["store_count"] if stat else 0
+        row["open_rate_calc"] = round(stat["open_store_count"] / stores * 100, 1) if stores else None
+        row["close_rate_calc"] = round(stat["close_store_count"] / stores * 100, 1) if stores else None
     for row in rights:
         row["avg_manwon"] = float(row["avg_manwon"])
     return build_context(rows, rights)
@@ -987,18 +998,19 @@ def _similar_areas(cands: list[dict]) -> dict | None:
     if not cands:
         return None
     rows = [candidate["row"] for candidate in cands]
-    closes = [_profile(row).get("폐업률") for row in rows if _profile(row).get("폐업률") is not None]
-    opens = [_profile(row).get("개업률") for row in rows if _profile(row).get("개업률") is not None]
+    closes = [row["close_rate_calc"] for row in rows if row.get("close_rate_calc") is not None]
+    opens = [row["open_rate_calc"] for row in rows if row.get("open_rate_calc") is not None]
     store_counts = [row["store_count"] for row in rows]
     summary = {
         "basis": "sales",
         "count": len(rows),
-        "closeRateAvg": round(statistics.fmean(closes), 2) if closes else None,
+        "closeRateAvg": round(statistics.fmean(closes), 1) if closes else None,
         "storeCountMedian": statistics.median(store_counts),
+        "storeCountAvg": round(statistics.fmean(store_counts), 1) if store_counts else None,
         "topCustomerAge": _top_age(rows),
         "topSalesTimeBand": _top_time(rows),
         "femaleShare": None,
-        "openRateAvg": round(statistics.fmean(opens), 2) if opens else None,
+        "openRateAvg": round(statistics.fmean(opens), 1) if opens else None,
         "franchiseShare": None,
     }
     top5 = [{
@@ -1006,8 +1018,8 @@ def _similar_areas(cands: list[dict]) -> dict | None:
         "areaName": candidate["name"],
         "sales": _profile(candidate["row"]).get("매출"),
         "storeCount": candidate["row"]["store_count"],
-        "closeRate": _profile(candidate["row"]).get("폐업률"),
-        "openRate": _profile(candidate["row"]).get("개업률"),
+        "closeRate": candidate["row"].get("close_rate_calc"),
+        "openRate": candidate["row"].get("open_rate_calc"),
         "floatingPopulation": candidate["traffic"],
     } for candidate in cands[:SIMILAR_TOP_N]]
     return {"summary": summary, "top5": top5}

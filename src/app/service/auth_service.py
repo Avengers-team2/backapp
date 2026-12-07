@@ -75,12 +75,6 @@ class AuthService:
                 detail="save_blacklisted_token 오류"
             )
 
-    # redis에 블랙리스트로 등록되어있는지 확인
-    async def is_blacklisted_token(self, access_token: str) -> bool:
-        key = f"{TOKEN_BLACKLIST_PREFIX}{access_token}"
-        # True -> 블랙리스트, False -> 사용가능
-        return await self.redis_repo.exists(key)
-
     # access/refresh 토큰 발급 + refresh redis 저장 (로그인 공통 로직)
     async def _issue_tokens(self, user_id: int, user_email: str, user_provider) -> JwtTokenDTO:
         # 유저의 정보 중 최소한의 정보만 claim에 담기

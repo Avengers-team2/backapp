@@ -21,8 +21,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 RETRY_AFTER_SECONDS = 60
 CONCURRENCY = 5
-CACHE_FILE = Path(__file__).resolve().parents[2] / "data" / "analysis_input" / "brand_cache.json"
-CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 _brands: list[dict] | None = None
 _lock = asyncio.Lock()
@@ -101,24 +99,6 @@ async def _fetch_year(client: httpx.AsyncClient, year: int) -> list[dict]:
     return list(brands.values())
 
 
-def _read_cache() -> list[dict] | None:
-    try:
-        if time.time() - CACHE_FILE.stat().st_mtime > CACHE_MAX_AGE_SECONDS:
-            return None
-        brands = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-        return brands if isinstance(brands, list) and brands else None
-    except (OSError, ValueError):
-        return None
-
-
-def _write_cache(brands: list[dict]) -> None:
-    try:
-        CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_FILE.write_text(json.dumps(brands, ensure_ascii=False), encoding="utf-8")
-    except OSError as e:
-        log.warning("가맹 브랜드 캐시 저장 실패: %s", e)
-
-
 def _safe_message(e: Exception) -> str:
     if isinstance(e, httpx.HTTPStatusError):
         code = e.response.status_code
@@ -140,11 +120,6 @@ async def load_brands() -> list[dict]:
     async with _lock:
         if _brands is not None:
             return _brands
-        cached = _read_cache()
-        if cached:
-            _brands = cached
-            log.info("가맹 브랜드 %d개 로드 (캐시 파일)", len(cached))
-            return _brands
         if _last_error and time.monotonic() - _last_error[0] < RETRY_AFTER_SECONDS:
             raise BrandApiError(_last_error[1])
         if not BRAND_API_KEY:
@@ -157,7 +132,6 @@ async def load_brands() -> list[dict]:
                     brands = await _fetch_year(client, year)
                     if brands:
                         _brands = brands
-                        _write_cache(brands)
                         _last_error = None
                         log.info("가맹 브랜드 %d개 로드 (%d년 기준)", len(brands), year)
                         return _brands
