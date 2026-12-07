@@ -420,6 +420,8 @@ def _finance_section(result: ReportAiResult, finance_fit) -> list:
         fix = saved.get("fix")
         middle = [_p(c.formula or "-", "cell")]
         if fix:
+            if fit == "FIT":
+                fix = "보완하면 좋은 점: " + fix
             middle += [Spacer(1, 1.5 * mm), _p(fix, "cell_fix")]
         rows.append([_p(c.label, "cell_bold"), _p(c.original or "-", "cell_right"), middle,
                      _fit_cell(fit, reason, cols[3] - 16)])
@@ -456,6 +458,8 @@ def _area_section(area_comparison, number: int) -> list:
             plan += [Spacer(1, 1 * mm), _p(f"원문: {quote}", "cell_small")]
         fix = _get(r, "fix")
         if fix:
+            if fit == "FIT":
+                fix = "보완하면 좋은 점: " + fix
             plan += [Spacer(1, 1.5 * mm), _p(fix, "cell_fix")]
         rows.append([_p(_get(r, "label") or "-", "cell_bold"),
                      [_p(_get(r, "analysisValue", "analysis_value") or "-", "cell"),

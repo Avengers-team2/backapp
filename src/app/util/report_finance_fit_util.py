@@ -111,23 +111,38 @@ def _josa(word: str, with_batchim: str, without: str) -> str:
     return word + with_batchim
 
 
+_QUOTE_TAIL = " \t\r\n.,，。)）]}\"'”’…"
+_DIGIT_BATCHIM = set("013678")   # 영·일·삼·육·칠·팔 → 받침 있음
+
+
+def quote_josa(quote: str) -> str:
+    """인용문 뒤 '이라고/라고'. 끝의 공백·마침표·쉼표·닫는 괄호·말줄임표를 빼고 마지막 글자로 고른다."""
+    s = (quote or "").rstrip(_QUOTE_TAIL)
+    last = s[-1:]
+    if "가" <= last <= "힣":
+        return "이라고" if (ord(last) - 0xAC00) % 28 else "라고"
+    if last.isdigit():
+        return "이라고" if last in _DIGIT_BATCHIM else "라고"
+    return "이라고"
+
+
 def _opening(check: FinanceCheck) -> str:
     if check.original:
-        return f'기획서는 {_josa(check.label, "을", "를")} "{check.original}"라고 적었습니다.'
+        return f'기획서는 {_josa(check.label, "을", "를")} "{check.original}"{quote_josa(check.original)} 적었습니다.'
     return f"기획서에 {_josa(check.label, '이', '가')} 없습니다."
 
 
 def _fix_text(check: FinanceCheck, issues: list[Issue]) -> str:
-    first = _opening(check)
+    first = "계산은 맞아요. " + _opening(check)
     missing = [i["name"] for i in issues if "note" not in i]
     notes = [i["note"] for i in issues if "note" in i]
     second_parts = []
     if missing:
         names = ", ".join(missing[:-1] + [_josa(missing[-1], "이", "가")]) if len(missing) > 1 else _josa(missing[0], "이", "가")
-        second_parts.append(f"계산은 재현되지만 {names} 없습니다.")
+        second_parts.append(f"다만 {names} 없습니다.")
     second_parts += notes
     asks = [i["ask"] for i in issues]
-    third = ("고, ".join(a + " 적" for a in asks) + "어 주세요.") if len(asks) <= 2 else "빠진 항목을 기획서에 적어 주세요."
+    third = ("고, ".join(a + " 적" for a in asks) + "어 두면 더 좋아요.") if len(asks) <= 2 else "빠진 항목을 기획서에 적어 두면 더 좋아요."
     return " ".join([first, *second_parts, third])
 
 
@@ -149,8 +164,8 @@ def build_finance_fit(finance: FinanceRaw, checks: list[FinanceCheck], plan_text
                 rule = FIT_RULES.get(c.label)
                 issues = rule(finance, text) if rule else []
                 if issues:
-                    fit = "REVIEW"
-                    reason = "계산은 맞음 · " + ", ".join(i["name"] + ("" if "note" in i else " 없음") for i in issues)
+                    fit = "FIT"   # 계산이 맞으면 근거만 빠져도 적합 (보완하면 좋은 점으로만 안내)
+                    reason = "계산 일치 · 보완하면 좋은 점 있음"
                     fix = _fix_text(c, issues)
                 else:
                     fit, reason, fix = "FIT", "계산 일치 · 내용 기준 충족", None
