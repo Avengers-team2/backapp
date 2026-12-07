@@ -20,9 +20,9 @@ def _has(pattern: str, text: str) -> bool:
     return re.search(pattern, text) is not None
 
 
-def _loan_context(text: str, f: FinanceRaw) -> str | None:
+def _loan_context(text: str, finance: FinanceRaw) -> str | None:
     """대출 항목이 있으면 그 줄과 앞뒤 줄을 돌려준다 (금리·기간·상환 방식을 찾을 범위). 없으면 None."""
-    has_loan = any(re.search(LOAN_WORDS, i.name) and (i.amount or 0) > 0 for i in f.funding)
+    has_loan = any(re.search(LOAN_WORDS, i.name) and (i.amount or 0) > 0 for i in finance.funding)
     if not has_loan:
         return None
     lines = text.split("\n")
@@ -33,20 +33,20 @@ def _loan_context(text: str, f: FinanceRaw) -> str | None:
     return "\n".join(picked)
 
 
-def _issues_startup(f: FinanceRaw, text: str) -> list[Issue]:
-    if _has(r"운전자금|개업\s*전|예비비|여유\s*자금", text) or any(re.search(r"운전|예비", i.name) for i in f.startup_costs):
+def _issues_startup(finance: FinanceRaw, text: str) -> list[Issue]:
+    if _has(r"운전자금|개업\s*전|예비비|여유\s*자금", text) or any(re.search(r"운전|예비", i.name) for i in finance.startup_costs):
         return []
     return [dict(name="운전자금·개업 전 비용 항목", ask="운전자금과 개업 전 비용을 창업 비용 항목에")]
 
 
-def _issues_funding(f: FinanceRaw, text: str) -> list[Issue]:
+def _issues_funding(finance: FinanceRaw, text: str) -> list[Issue]:
     issues: list[Issue] = []
-    fund, cost = sum_items(f.funding), sum_items(f.startup_costs)
+    fund, cost = sum_items(finance.funding), sum_items(finance.startup_costs)
     if fund is not None and cost is not None and fund == cost \
-            and not any(re.search(r"운전|예비", i.name) for i in f.startup_costs):
+            and not any(re.search(r"운전|예비", i.name) for i in finance.startup_costs):
         issues.append(dict(name="여유 자금 0원", ask="운전자금을 조달 계획에",
                            note="조달 합계와 창업 비용 합계가 같아 여유 자금이 0원입니다."))
-    loan = _loan_context(text, f)
+    loan = _loan_context(text, finance)
     if loan is not None:
         if not _has(r"금리|이자율|\d\s*%", loan):
             issues.append(dict(name="대출 금리", ask="대출 금리를"))
@@ -54,12 +54,12 @@ def _issues_funding(f: FinanceRaw, text: str) -> list[Issue]:
             issues.append(dict(name="대출 기간", ask="대출 기간을"))
         if not _has(r"상환|거치", loan):
             issues.append(dict(name="상환 방식", ask="상환 방식을"))
-        if not any(re.search(r"이자|금융비용|상환", i.name) for i in f.monthly_costs):
+        if not any(re.search(r"이자|금융비용|상환", i.name) for i in finance.monthly_costs):
             issues.append(dict(name="운영 비용의 이자 항목", ask="운영 비용에 대출 이자 항목을"))
     return issues
 
 
-def _issues_sales(f: FinanceRaw, text: str) -> list[Issue]:
+def _issues_sales(finance: FinanceRaw, text: str) -> list[Issue]:
     issues: list[Issue] = []
     if not _has(r"부가세|부가가치세|VAT|공급가액", text):
         issues.append(dict(name="객단가의 부가세 포함 여부", ask="객단가가 부가세 포함인지 제외인지"))
@@ -68,25 +68,25 @@ def _issues_sales(f: FinanceRaw, text: str) -> list[Issue]:
     return issues
 
 
-def _issues_monthly_cost(f: FinanceRaw, text: str) -> list[Issue]:
-    if _has(r"4대\s*보험|사대\s*보험|퇴직", text) or any(re.search(r"보험|퇴직", i.name) for i in f.monthly_costs):
+def _issues_monthly_cost(finance: FinanceRaw, text: str) -> list[Issue]:
+    if _has(r"4대\s*보험|사대\s*보험|퇴직", text) or any(re.search(r"보험|퇴직", i.name) for i in finance.monthly_costs):
         return []
     return [dict(name="4대 보험·퇴직금 기준", ask="인건비에 4대 보험과 퇴직금을 포함하는지")]
 
 
-def _issues_profit(f: FinanceRaw, text: str) -> list[Issue]:
+def _issues_profit(finance: FinanceRaw, text: str) -> list[Issue]:
     if not _has(r"순이익", text) or _has(DEDUCTION, text):
         return []
     return [dict(name="이자·세금·대표 보수 차감 언급", ask="영업이익으로 용어를 바꾸거나 이자·세금·대표 보수를 차감한 금액을")]
 
 
-def _issues_payback(f: FinanceRaw, text: str) -> list[Issue]:
+def _issues_payback(finance: FinanceRaw, text: str) -> list[Issue]:
     if _has(r"세후|인출|현금흐름", text):
         return []
     return [dict(name="세후·대표 인출 후 현금흐름 기준", ask="회수 기간을 세후·대표 인출 후 현금흐름 기준으로 계산해")]
 
 
-def _issues_break_even(f: FinanceRaw, text: str) -> list[Issue]:
+def _issues_break_even(finance: FinanceRaw, text: str) -> list[Issue]:
     if _has(r"고정비|변동비", text):
         return []
     return [dict(name="고정비·변동비 구분 기준", ask="비용을 고정비와 변동비로 나눈 표를")]

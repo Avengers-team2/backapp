@@ -22,7 +22,7 @@ BREAK_EVEN_TOLERANCE_RATE = 0.05    # 5% 이내면 일치
 # 1-3. 월 운영 비용 중 매출에 따라 변하는 비용(변동비) 항목 이름 → 손익분기점 계산 때 고정비에서 뺀다
 VARIABLE_COST_PATTERN = r"재료|자재|원가|식자재|원재료|생화|매입|부자재"
 
-# . 항목별 배점 (예시 PDF 기준 가안, 합계 100)
+# 2. 항목별 배점 (예시 PDF 기준 가안, 합계 100)
 ITEM_WEIGHTS = {
     "item_differentiation": 20,
     "market_customer": 20,
@@ -33,6 +33,7 @@ ITEM_WEIGHTS = {
 }
 
 
+# 비용 항목 금액의 합 (금액이 하나도 없으면 None)
 def sum_items(items: list[CostItem]) -> int | None:
     total = 0
     found = False          # 금액이 하나라도 있었는지
@@ -46,6 +47,7 @@ def sum_items(items: list[CostItem]) -> int | None:
     return total if found else None
 
 
+# 원 → "7,000만 원" 글자 (소수 한 자리까지)
 def to_manwon(won: int | float) -> str:
     man = won / 10000
 
@@ -53,7 +55,7 @@ def to_manwon(won: int | float) -> str:
         return f"{int(man):,}만 원"
     else:
         return f"{man:,.1f}만 원"
-    
+
 
 def to_months(months: int | float) -> str:
     # 10.0 → "10", 11.4 → "11.4" (PDF에 "10.0개월"로 찍히지 않게)
@@ -62,6 +64,7 @@ def to_months(months: int | float) -> str:
     return f"{months}"
 
 
+# 원문 수치와 계산값이 허용 오차(TOLERANCE_RATE) 안에서 같은지
 def is_match(original: float, calculated: float) -> bool:
     if original == 0:
         return original == calculated
@@ -70,13 +73,14 @@ def is_match(original: float, calculated: float) -> bool:
     return diff <= TOLERANCE_RATE
 
 
-def check_startup_total(f: FinanceRaw) -> FinanceCheck:
+# 창업 비용 세부 항목의 합 = 적힌 합계?
+def check_startup_total(finance: FinanceRaw) -> FinanceCheck:
     label = "창업 비용 합계"
-    calc = sum_items(f.startup_costs)
-    original = f.startup_cost_total
+    calculated = sum_items(finance.startup_costs)
+    original = finance.startup_cost_total
 
     # 계산할 값이나 원문 합계가 없으면 근거 누락
-    if calc is None or original is None:
+    if calculated is None or original is None:
         return FinanceCheck(
             label=label,
             original=to_manwon(original) if original is not None else None,
@@ -85,10 +89,10 @@ def check_startup_total(f: FinanceRaw) -> FinanceCheck:
         )
 
     # 계산식: "3,000만 원 + 2,500만 원 + ... = 7,000만 원"
-    parts = [to_manwon(item.amount) for item in f.startup_costs if item.amount is not None]
-    formula = " + ".join(parts) + f" = {to_manwon(calc)}"
+    parts = [to_manwon(item.amount) for item in finance.startup_costs if item.amount is not None]
+    formula = " + ".join(parts) + f" = {to_manwon(calculated)}"
 
-    result = "일치" if is_match(original, calc) else "불일치"
+    result = "일치" if is_match(original, calculated) else "불일치"
 
     return FinanceCheck(
         label=label,
@@ -98,16 +102,17 @@ def check_startup_total(f: FinanceRaw) -> FinanceCheck:
     )
 
 
-def check_funding(f: FinanceRaw) -> FinanceCheck:
+# 자금 조달 합계가 창업 비용 이상인가? (모자랄 때만 불일치)
+def check_funding(finance: FinanceRaw) -> FinanceCheck:
     label = "자금 조달"
 
-    fund = sum_items(f.funding) 
-    cost = sum_items(f.startup_costs)
+    fund = sum_items(finance.funding)
+    cost = sum_items(finance.startup_costs)
 
     if fund is None or cost is None:
         return FinanceCheck(label=label, original=None, formula=None, result="근거 누락")
-    
-    parts = [to_manwon(item.amount) for item in f.funding if item.amount is not None]
+
+    parts = [to_manwon(item.amount) for item in finance.funding if item.amount is not None]
     original = " + ".join(parts)
 
     # 계산식: "4,500만 원 + 3,000만 원 = 7,500만 원"
@@ -126,23 +131,24 @@ def check_funding(f: FinanceRaw) -> FinanceCheck:
     return FinanceCheck(label=label, original=original, formula=formula, result=result)
 
 
-def check_sales(f: FinanceRaw) -> FinanceCheck:
+# 예상 월 매출 = 객단가 × 하루 고객 수 × 월 영업일?
+def check_sales(finance: FinanceRaw) -> FinanceCheck:
     label = "예상 매출"
 
-    price = f.unit_price
-    customers = f.daily_customers
-    days = f.operating_days
-    original = f.monthly_sales
+    price = finance.unit_price
+    customers = finance.daily_customers
+    days = finance.operating_days
+    original = finance.monthly_sales
 
-    if price is None or customers is None or days is None or original is None: 
-        display = to_manwon(original) if (original != None) else None
+    if price is None or customers is None or days is None or original is None:
+        original_text = to_manwon(original) if original is not None else None
 
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
-    calc = price * customers * days 
-    formula = f"{price:,}원 x {customers}명 x {days}일 = {calc:,}원"
+    calculated = price * customers * days
+    formula = f"{price:,}원 x {customers}명 x {days}일 = {calculated:,}원"
 
-    if is_match(original, calc) == True:
+    if is_match(original, calculated):
         result = "일치"
     else:
         result = "불일치"
@@ -150,20 +156,21 @@ def check_sales(f: FinanceRaw) -> FinanceCheck:
     return FinanceCheck(label=label, original=to_manwon(original), formula=formula, result=result)
 
 
-def check_monthly_cost(f: FinanceRaw) -> FinanceCheck:
+# 월 운영 비용 세부 항목의 합 = 적힌 합계?
+def check_monthly_cost(finance: FinanceRaw) -> FinanceCheck:
     label = "운영 비용"
 
-    calc = sum_items(f.monthly_costs)
-    original = f.monthly_cost_total
+    calculated = sum_items(finance.monthly_costs)
+    original = finance.monthly_cost_total
 
-    if calc is None or original is None:
-        display = to_manwon(original) if original is not None else None
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+    if calculated is None or original is None:
+        original_text = to_manwon(original) if original is not None else None
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
-    parts = [to_manwon(item.amount) for item in f.monthly_costs if item.amount is not None]
-    formula = " + ".join(parts) + f" = {to_manwon(calc)}"
+    parts = [to_manwon(item.amount) for item in finance.monthly_costs if item.amount is not None]
+    formula = " + ".join(parts) + f" = {to_manwon(calculated)}"
 
-    if is_match(original, calc) == True:
+    if is_match(original, calculated):
         result = "일치"
     else:
         result = "불일치"
@@ -171,21 +178,22 @@ def check_monthly_cost(f: FinanceRaw) -> FinanceCheck:
     return FinanceCheck(label=label, original=to_manwon(original), formula=formula, result=result)
 
 
-def check_profit(f: FinanceRaw) -> FinanceCheck:
+# 월 순이익 = 월 매출 - 월 운영 비용?
+def check_profit(finance: FinanceRaw) -> FinanceCheck:
     label = "월 순이익"
 
-    sales = f.monthly_sales
-    cost = f.monthly_cost_total
-    original = f.monthly_profit
+    sales = finance.monthly_sales
+    cost = finance.monthly_cost_total
+    original = finance.monthly_profit
 
     if sales is None or cost is None or original is None:
-        display = to_manwon(original) if original is not None else None
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+        original_text = to_manwon(original) if original is not None else None
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
-    calc = sales - cost
-    formula = to_manwon(sales) + " - " + to_manwon(cost) + " = " + to_manwon(calc)
+    calculated = sales - cost
+    formula = to_manwon(sales) + " - " + to_manwon(cost) + " = " + to_manwon(calculated)
 
-    if is_match(original, calc) == True:
+    if is_match(original, calculated):
         result = "일치"
     else:
         result = "불일치"
@@ -193,80 +201,84 @@ def check_profit(f: FinanceRaw) -> FinanceCheck:
     return FinanceCheck(label=label, original=to_manwon(original), formula=formula, result=result)
 
 
-def check_payback(f: FinanceRaw) -> FinanceCheck:
+# 투자금 회수 기간 = 창업 비용 ÷ 월 순이익? (순이익이 0 이하면 계산할 수 없어 근거 누락)
+def check_payback(finance: FinanceRaw) -> FinanceCheck:
     label = "투자금 회수 기간"
 
-    cost = sum_items(f.startup_costs)
+    cost = sum_items(finance.startup_costs)
     if cost is None:
-        cost = f.startup_cost_total
+        cost = finance.startup_cost_total
 
-    if f.monthly_sales is not None and f.monthly_cost_total is not None:
-        profit = f.monthly_sales - f.monthly_cost_total
+    if finance.monthly_sales is not None and finance.monthly_cost_total is not None:
+        profit = finance.monthly_sales - finance.monthly_cost_total
     else:
-        profit = f.monthly_profit
+        profit = finance.monthly_profit
 
-    original = f.payback_months
-    display = f"약 {to_months(original)}개월" if original is not None else None
+    original = finance.payback_months
+    original_text = f"약 {to_months(original)}개월" if original is not None else None
     if cost is None or profit is None or original is None:
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
     if profit <= 0:
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
-    calc = round(cost / profit, 1)
-    formula = f"{to_manwon(cost)} ÷ {to_manwon(profit)} = 약 {to_months(calc)}개월"
+    calculated = round(cost / profit, 1)
+    formula = f"{to_manwon(cost)} ÷ {to_manwon(profit)} = 약 {to_months(calculated)}개월"
 
-    if abs(original - calc) <= PAYBACK_TOLERANCE_MONTHS:
+    if abs(original - calculated) <= PAYBACK_TOLERANCE_MONTHS:
         result = "일치"
     else:
         result = "불일치"
 
-    return FinanceCheck(label=label, original=display, formula=formula, result=result)
+    return FinanceCheck(label=label, original=original_text, formula=formula, result=result)
 
 
-def check_break_even(f: FinanceRaw) -> FinanceCheck:
+# 손익분기 매출 = 고정비 ÷ (1 - 재료비 비율)?
+def check_break_even(finance: FinanceRaw) -> FinanceCheck:
     label = "손익분기점"
 
     # 1) 원문에 손익분기 매출이 없으면 근거 누락
-    original = f.break_even_sales
+    original = finance.break_even_sales
     if original is None:
         return FinanceCheck(label=label, original=None, formula=None, result="근거 누락")
-    display = to_manwon(original)
+    original_text = to_manwon(original)
 
     # 2) 고정비 = 월 운영 비용 항목 중 변동비(재료비 등)를 뺀 합
-    fixed_items = [item.amount for item in f.monthly_costs
+    fixed_items = [item.amount for item in finance.monthly_costs
                    if item.amount is not None and not re.search(VARIABLE_COST_PATTERN, item.name)]
-    ratio = f.material_ratio
+    ratio = finance.material_ratio
     # 3) 고정비 항목이나 재료비 비율이 없으면 검산할 수 없음
     if not fixed_items or ratio is None or not 0 < ratio < 100:
-        return FinanceCheck(label=label, original=display, formula=None, result="근거 누락")
+        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
     # 4) 손익분기 매출 = 고정비 ÷ (1 - 재료비 비율)
     fixed = sum(fixed_items)
-    calc = round(fixed / (1 - ratio / 100))
-    formula = f"{to_manwon(fixed)} ÷ (1 - {ratio:g}%) = 약 {to_manwon(round(calc, -4))}"
+    calculated = round(fixed / (1 - ratio / 100))
+    formula = f"{to_manwon(fixed)} ÷ (1 - {ratio:g}%) = 약 {to_manwon(round(calculated, -4))}"
 
-    if abs(original - calc) <= calc * BREAK_EVEN_TOLERANCE_RATE:
+    if abs(original - calculated) <= calculated * BREAK_EVEN_TOLERANCE_RATE:
         result = "일치"
     else:
         result = "불일치"
 
-    return FinanceCheck(label=label, original=display, formula=formula, result=result)
+    return FinanceCheck(label=label, original=original_text, formula=formula, result=result)
 
 
-def build_finance_checks(f: FinanceRaw) -> list[FinanceCheck]:
+# 재무 검산 7개를 정해진 순서로 만든다 (화면·PDF에 이 순서로 나옴)
+def build_finance_checks(finance: FinanceRaw) -> list[FinanceCheck]:
     checks = []
 
-    checks.append(check_startup_total(f))
-    checks.append(check_funding(f))
-    checks.append(check_sales(f))
-    checks.append(check_monthly_cost(f))
-    checks.append(check_profit(f))
-    checks.append(check_payback(f))
-    checks.append(check_break_even(f))
+    checks.append(check_startup_total(finance))
+    checks.append(check_funding(finance))
+    checks.append(check_sales(finance))
+    checks.append(check_monthly_cost(finance))
+    checks.append(check_profit(finance))
+    checks.append(check_payback(finance))
+    checks.append(check_break_even(finance))
 
     return checks
 
 
+# 항목 점수(5점 만점) → 등급
 def score_to_grade(score: int) -> str:
     if score >= 4:
         return "우수"
@@ -278,6 +290,7 @@ def score_to_grade(score: int) -> str:
         return "매우 미흡"
 
 
+# 항목별 점수 → 항목별 등급 목록
 def build_grades(items: list[ItemReview]) -> list[ItemGrade]:
     grades = []
 
@@ -288,6 +301,7 @@ def build_grades(items: list[ItemReview]) -> list[ItemGrade]:
     return grades
 
 
+# 항목별 점수(5점 만점)에 배점을 곱해 100점 만점 종합 점수로 환산
 def calc_total_score(items: list[ItemReview]) -> int:
     total = 0
 
@@ -310,8 +324,10 @@ def total_to_grade(total_score: int) -> str:
         return "매우 미흡"
 
 
+# 재무 불일치가 있으면 수익성 항목은 최대 3점(보통)까지만 준다
 PROFIT_ITEM_KEY = "business_model_profit"
 PROFIT_MAX_SCORE_WHEN_MISMATCH = 3
+
 
 def cap_profit_score(items: list[ItemReview], checks: list[FinanceCheck]) -> None:
     if not any(check.result == "불일치" for check in checks):
@@ -334,6 +350,7 @@ FINANCE_ACTIONS = {
 DEFAULT_FINANCE_ACTION = "원문 수치를 다시 계산해 고쳐 적으세요."
 
 
+# 검산 결과 → 개선 제안 (불일치는 높음, 손익분기점 근거 누락은 보통)
 def build_finance_suggestions(checks: list[FinanceCheck]) -> list[Suggestion]:
     suggestions = []
 

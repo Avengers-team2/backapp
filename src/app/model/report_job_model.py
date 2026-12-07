@@ -31,3 +31,10 @@ class ReportJob(Base):
     report_job_error_message: Mapped[str | None] = mapped_column(Text)
     # 검토 시작 때 연결한 상권 분석 (연결 안 하면 NULL)
     report_job_analysis_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("analysis.analysis_id"), nullable=True)
+
+
+# 기존 report_job 테이블을 새 구조에 맞추는 SQL (main.py 시작 시 실행. 여러 번 실행해도 안전)
+# create_all 은 이미 있는 테이블에 열을 추가하지 않으므로, 새로 추가한 열은 여기에 적는다.
+REPORT_JOB_MIGRATIONS = [
+    "ALTER TABLE report_job ADD COLUMN IF NOT EXISTS report_job_analysis_id BIGINT REFERENCES analysis(analysis_id)",
+]
