@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import xml.etree.ElementTree as ET
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +20,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 KSTARTUP_URL = "https://apis.data.go.kr/B552735/kisedKstartupService01/getAnnouncementInformation01"
 MSS_URL = "https://apis.data.go.kr/1421000/mssBizService_v2/getbizList_v2"
 BIZINFO_URL = "https://apis.data.go.kr/1421000/bizinfo/pblancBsnsService"
-MSS_MAX_PAGES = 5
+MSS_PAGE_SIZE = 100
 
 Row = dict[str, Any]
 
@@ -40,10 +39,6 @@ def _row(**fields: Any) -> Row:
     base.update(fields)
     base["title"] = base["title"] or "(제목 없음)"
     return base
-
-
-def _is_ended(row: Row, today: date) -> bool:
-    return row["end_date"] is not None and row["end_date"] < today
 
 
 def _with_scheme(url: str) -> str:
@@ -70,10 +65,7 @@ async def fetch_kstartup(client: httpx.AsyncClient) -> list[Row]:
         if not batch or len(items) >= data.get("matchCount", 0):
             break
         page += 1
-
-    today = date.today()
-    rows = [_normalize_kstartup(i) for i in items]
-    return [r for r in rows if not _is_ended(r, today)]
+    return [_normalize_kstartup(i) for i in items]
 
 
 def _normalize_kstartup(i: dict) -> Row:
@@ -96,18 +88,18 @@ def _normalize_kstartup(i: dict) -> Row:
 
 
 async def fetch_mss(client: httpx.AsyncClient) -> list[Row]:
-    today = date.today()
     rows: list[Row] = []
-    for page in range(1, MSS_MAX_PAGES + 1):
+    page = 1
+    while True:
         res = await client.get(MSS_URL, params={
             "serviceKey": DATA_GO_KR_API_KEY,
-            "pageNo": page, "numOfRows": 100,
+            "pageNo": page, "numOfRows": MSS_PAGE_SIZE,
         })
         items = _xml_items_or_raise(res, "mss")
-        if not items:
+        rows.extend(r for r in (_normalize_mss(i) for i in items) if r["end_date"])
+        if len(items) < MSS_PAGE_SIZE:
             break
-        page_rows = [_normalize_mss(i) for i in items]
-        rows.extend(r for r in page_rows if r["end_date"] and not _is_ended(r, today))
+        page += 1
     return rows
 
 
@@ -141,10 +133,7 @@ async def fetch_bizinfo(client: httpx.AsyncClient) -> list[Row]:
         if not batch or len(items) >= int(body.get("totalCount", 0)):
             break
         page += 1
-
-    today = date.today()
-    rows = [_normalize_bizinfo(i) for i in items]
-    return [r for r in rows if not _is_ended(r, today)]
+    return [_normalize_bizinfo(i) for i in items]
 
 
 def _normalize_bizinfo(i: dict) -> Row:

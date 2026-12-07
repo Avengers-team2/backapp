@@ -10,12 +10,11 @@ from app.infrastructure.external.public_data_api import CollectError, collect_al
 from app.repository.analysis_input_repository import AnalysisInputRepository, get_analysis_input_repository
 from app.schema.support_schema import SupportProgramDTO
 from app.util.industry_map_util import label_by_code
-from app.util.support_util import clip, to_category_group
+from app.util.support_util import normalize, to_category_group
 
 log = logging.getLogger(__name__)
 
 CACHE_TTL_SECONDS = 30 * 60
-RESULT_LIMIT = 300
 SUMMARY_LENGTH = 120
 
 STATUS_WORDS: dict[str, list[str]] = {
@@ -77,10 +76,7 @@ _refreshing: asyncio.Task | None = None
 
 async def _refresh() -> None:
     global _rows, _fetched_at
-    try:
-        results = await collect_all()
-    except CollectError:
-        return
+    results = await collect_all()
     rows = [row for source_rows in results.values() for row in source_rows]
     if rows:
         _rows = rows
@@ -109,10 +105,6 @@ async def preload_programs() -> None:
         pass
 
 
-def _normalize(text: str | None) -> str:
-    return "".join((text or "").split()).lower()
-
-
 def _match_keyword(row: dict, keyword: str, scope: SearchScope) -> bool:
     if not keyword:
         return True
@@ -122,7 +114,7 @@ def _match_keyword(row: dict, keyword: str, scope: SearchScope) -> bool:
         fields = [row["organization"]]
     else:
         fields = [row["title"], row["organization"], row["summary"], row["category"]]
-    return any(keyword in _normalize(f) for f in fields)
+    return any(keyword in normalize(f) for f in fields)
 
 
 SEOUL_GU = [
@@ -152,23 +144,17 @@ def _in_seoul(row: dict) -> bool:
     return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
 
 
-def _industry_hit(row: dict, specific_words: list[str], large_words: list[str]) -> bool:
-    title = _normalize(row["title"])
-    text = _normalize(" ".join(filter(None, [row["title"], row["summary"]])))
-    return any(w in text for w in specific_words) or any(w in title for w in large_words)
-
-
-def _relevance(row: dict, status_words: list[str], specific_words: list[str], large_words: list[str]) -> int:
-    conditions = _normalize(" ".join(row["targets"] + row["career"]))
-    text = _normalize(" ".join(filter(None, [row["title"], row["summary"]])))
-    score = 0
-    if _industry_hit(row, specific_words, large_words):
-        score += 4
+def _score(row: dict, status_words: list[str], specific_words: list[str], large_words: list[str]) -> tuple[int, bool]:
+    title = normalize(row["title"])
+    text = normalize(" ".join(filter(None, [row["title"], row["summary"]])))
+    conditions = normalize(" ".join(row["targets"] + row["career"]))
+    hit = any(w in text for w in specific_words) or any(w in title for w in large_words)
+    score = 4 if hit else 0
     if any(w in text for w in SMALL_BIZ_WORDS):
         score += 2
     if any(w in conditions or w in text for w in status_words):
         score += 1
-    return score
+    return score, hit
 
 
 def _industry_names(analysis) -> tuple[str | None, str | None, str | None]:
@@ -202,7 +188,7 @@ def _to_dto(row: dict) -> SupportProgramDTO:
         organization=row["organization"],
         category=row["category"],
         category_group=to_category_group(row["category"]),
-        summary=clip(row["summary"], SUMMARY_LENGTH),
+        summary=row["summary"][:SUMMARY_LENGTH] if row["summary"] else None,
         start_date=row["start_date"],
         end_date=row["end_date"],
         period_text=row["period_text"],
@@ -224,14 +210,14 @@ class SupportService:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e))
 
         today = date.today()
-        word = _normalize(keyword)
+        word = normalize(keyword)
         rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope) and _in_seoul(r)]
         rows.sort(key=_deadline_key)
 
         if input_id is not None:
             rows = await self._filter_by_analysis(rows, input_id, user_id)
 
-        return [_to_dto(r) for r in rows[:RESULT_LIMIT]]
+        return [_to_dto(r) for r in rows]
 
     async def _filter_by_analysis(self, rows: list[dict], input_id: int, user_id: int | None) -> list[dict]:
         if user_id is None:
@@ -243,18 +229,18 @@ class SupportService:
         status_words = STATUS_WORDS.get(analysis.input_use_purpose or "", [])
         large, mid, small = _industry_names(analysis)
         specific_words = [
-            _normalize(w)
+            normalize(w)
             for value in (mid, small)
             if value
             for w in value.replace("·", " ").split()
             if len(w.strip()) >= 2
         ]
-        specific_words += MID_WORDS.get(_normalize(mid), [])
+        specific_words += MID_WORDS.get(normalize(mid), [])
         large_words = LARGE_WORDS.get(large or "", [])
 
-        scored = [(r, _relevance(r, status_words, specific_words, large_words)) for r in rows]
+        scored = [(r, *_score(r, status_words, specific_words, large_words)) for r in rows]
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [{**r, "_matched": _industry_hit(r, specific_words, large_words)} for r, _ in scored]
+        return [{**r, "_matched": hit} for r, _, hit in scored]
 
 
 def get_support_service(

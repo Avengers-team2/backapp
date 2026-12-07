@@ -108,8 +108,5 @@ def to_regions(*values: str | None) -> list[str]:
     return sorted(found, key=order.index)
 
 
-def clip(value: str | None, length: int) -> str | None:
-    if value is None:
-        return None
-    value = value.strip()
-    return value[:length] if value else None
+def normalize(text: str | None) -> str:
+    return "".join((text or "").split()).lower()
