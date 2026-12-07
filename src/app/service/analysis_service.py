@@ -64,33 +64,6 @@ def _load_model_or_none():
         return None
 
 
-def _build_ai_comment(result: dict) -> str | None:
-    """분석 결과 값을 Gemini에 보내 자연어 해설을 받는다. 프롬프트는 app/llm_prompt/analysis_engine_prompt.md.
-    키가 없거나 호출이 실패하면 None을 돌려준다 (분석 결과 자체는 영향을 받지 않는다)."""
-    import json
-    import logging
-    from pathlib import Path
-
-    try:
-        prompt_path = Path(__file__).resolve().parents[1] / "llm_prompt" / "analysis_engine_prompt.md"
-        system_prompt = prompt_path.read_text(encoding="utf-8")
-        keys = ("선택_상권_이름", "예측_매출_합계", "기준_분기_실제_매출", "서울_상위", "점수",
-                "항목별_점수", "대체_상권", "추가_정보")
-        payload = {k: result.get(k) for k in keys}
-        from langchain_core.messages import HumanMessage, SystemMessage
-        from app.infrastructure.llm import get_area_llm
-        reply = get_area_llm().invoke([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=json.dumps(payload, ensure_ascii=False, default=str)),
-        ])
-        text = reply.content if isinstance(reply.content, str) else "".join(
-            part.get("text", "") for part in reply.content if isinstance(part, dict))
-        return text.strip() or None
-    except Exception as e:
-        logging.getLogger(__name__).warning("AI 해설 생성 실패: %s", e)
-        return None
-
-
 def _substitute_info(selected_code, chosen: dict) -> dict | None:
     """선택한 상권과 실제로 계산한 상권이 다를 때만 알려 준다 (이름 포함)"""
     if str(chosen["code"]) == str(selected_code):
@@ -206,9 +179,6 @@ class AnalysisService:
             result["선택_상권_이름"] = selected_names.get(str(inp.input_trdar_cd))
         except FileNotFoundError as e:
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(e))
-
-        # AI 해설: 분석 결과를 바탕으로 미리 만들어 함께 저장한다. 실패하면 None (규칙 기반 문장은 그대로 나간다)
-        result["AI_해설"] = await asyncio.to_thread(_build_ai_comment, result)
 
         await self.input_repo.create_analysis({
             "input_id": input_id,

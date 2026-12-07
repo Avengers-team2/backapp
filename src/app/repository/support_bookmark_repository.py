@@ -8,16 +8,20 @@ from app.infrastructure.postgresql import get_postgresql_db
 from app.model.support_bookmark_model import SupportBookmark
 
 
+def _same_program(user_id: int, source: str, source_id: str):
+    return (
+        SupportBookmark.user_id == user_id,
+        SupportBookmark.bookmark_program_source == source,
+        SupportBookmark.bookmark_program_id == source_id,
+    )
+
+
 class SupportBookmarkRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
     async def exists_bookmark(self, user_id: int, source: str, source_id: str) -> bool:
-        query = select(SupportBookmark.bookmark_id).where(
-            SupportBookmark.user_id == user_id,
-            SupportBookmark.bookmark_program_source == source,
-            SupportBookmark.bookmark_program_id == source_id,
-        )
+        query = select(SupportBookmark.bookmark_id).where(*_same_program(user_id, source, source_id))
         result = await self.db.execute(query)
         return result.scalar_one_or_none() is not None
 
@@ -32,11 +36,7 @@ class SupportBookmarkRepository:
         await self.db.commit()
 
     async def delete_bookmark(self, user_id: int, source: str, source_id: str) -> None:
-        query = delete(SupportBookmark).where(
-            SupportBookmark.user_id == user_id,
-            SupportBookmark.bookmark_program_source == source,
-            SupportBookmark.bookmark_program_id == source_id,
-        )
+        query = delete(SupportBookmark).where(*_same_program(user_id, source, source_id))
         await self.db.execute(query)
         await self.db.commit()
 

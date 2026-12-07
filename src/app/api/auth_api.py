@@ -2,13 +2,12 @@ import os
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, Query, Request, Response, HTTPException
 from app.schema.common_schema import ApiResponseDTO
-from app.schema.user_schema import UserClaimDTO
 from app.enum.user_enum import UserProvider
 from app.schema.auth_schema import JwtTokenDTO, LoginRequestDTO, SocialLoginRequestDTO
 from app.schema.user_schema import UserCreateDTO
 from app.service.auth_service import AuthService, get_auth_service
 from app.service.user_service import UserService, get_user_service
-from app.dependencie.auth_dependency import get_current_user, get_tokens
+from app.dependencie.auth_dependency import get_tokens
 
 # 소셜 로그인용
 import httpx  # 추가 요청
@@ -70,25 +69,37 @@ def _read_redirect_path(request: Request) -> str | None:
     return _safe_redirect_path(request.cookies.get(LOGIN_REDIRECT_COOKIE))
 
 
-# 쿠키에 토큰 저장 (로그인/소셜로그인 공통)
-def _set_auth_cookies(response: Response, tokens: JwtTokenDTO) -> None:
+# 토큰 쿠키 공통 옵션 (secure 는 HTTPS 배포 시 True 로 바꾼다)
+TOKEN_COOKIE_OPTIONS = {"httponly": True, "secure": False, "samesite": "lax"}
+ACCESS_TOKEN_MAX_AGE = 60 * 60 * 24
+REFRESH_TOKEN_MAX_AGE = 60 * 60 * 24 * 30
+
+
+# access 토큰 쿠키 저장 (로그인, 재발급에서 함께 쓴다)
+def _set_access_cookie(response: Response, access_token: str) -> None:
     response.set_cookie(
         key="access_token",
-        value=tokens.access_token,
-        httponly=True,
-        secure=False,
-        samesite="lax",
-        max_age=60 * 60 * 24
+        value=access_token,
+        max_age=ACCESS_TOKEN_MAX_AGE,
+        **TOKEN_COOKIE_OPTIONS
     )
 
+
+# 토큰 쿠키 저장 (로그인/소셜로그인 공통)
+def _set_auth_cookies(response: Response, tokens: JwtTokenDTO) -> None:
+    _set_access_cookie(response, tokens.access_token)
     response.set_cookie(
         key="refresh_token",
         value=tokens.refresh_token,
-        httponly=True,
-        secure=False,
-        samesite="lax",
-        max_age=60 * 60 * 24 * 30
+        max_age=REFRESH_TOKEN_MAX_AGE,
+        **TOKEN_COOKIE_OPTIONS
     )
+
+
+# 토큰 쿠키 삭제 (로그아웃, 재발급 실패에서 함께 쓴다)
+def _clear_auth_cookies(response: Response) -> None:
+    response.delete_cookie("access_token")
+    response.delete_cookie("refresh_token")
 
 
 # 프론트(signUpApi, checkEmailApi)가 /auth 아래로 호출한다.
@@ -204,6 +215,38 @@ async def login(
     )
 
 
+# 소셜 로그인 시작 공통: 인증 화면으로 보내면서, 로그인 후 돌아갈 경로를 쿠키에 보관한다
+def _social_login_redirect(auth_url: str, params: dict, next: str | None, redirect: str | None) -> RedirectResponse:
+    response = RedirectResponse(f"{auth_url}?{urlencode(params)}")
+    _remember_redirect_path(response, next or redirect)
+    return response
+
+
+# 소셜 콜백 공통: 인가 코드 -> 액세스 토큰 -> 사용자 정보(JSON)
+async def _fetch_social_userinfo(token_url: str, userinfo_url: str, client_id: str, client_secret: str,
+                                 redirect_uri: str, code: str, label: str) -> dict:
+    async with httpx.AsyncClient() as client:
+        token_res = await client.post(
+            token_url,
+            data={
+                "code": code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code"
+            }
+        )
+        access_token = token_res.json().get("access_token")
+        if not access_token:
+            raise HTTPException(status_code=400, detail=f"{label} 토큰 발급 실패")
+
+        user_res = await client.get(
+            userinfo_url,
+            headers={"Authorization": f"Bearer {access_token}"}
+        )
+    return user_res.json()
+
+
 # ---------------- 구글 로그인 ----------------
 GOOGLE_AUTH_URL = os.getenv("GOOGLE_AUTH_URL")
 GOOGLE_TOKEN_URL = os.getenv("GOOGLE_TOKEN_URL")
@@ -231,10 +274,7 @@ async def google_login(
         "prompt": "consent"
     }
 
-    url = f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
-    response = RedirectResponse(url)
-    _remember_redirect_path(response, next or redirect)
-    return response
+    return _social_login_redirect(GOOGLE_AUTH_URL, params, next, redirect)
 
 
 # /auth/google/callback
@@ -247,30 +287,10 @@ async def google_login_callback(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "redirect_uri": GOOGLE_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-
-        token_data = token_res.json()
-        access_token = token_data.get("access_token")
-
-        if not access_token:
-            raise HTTPException(status_code=400, detail="구글 토큰 발급 실패")
-
-        user_res = await client.get(
-            GOOGLE_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json()
+    user = await _fetch_social_userinfo(
+        GOOGLE_TOKEN_URL, GOOGLE_USERINFO_URL, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+        GOOGLE_REDIRECT_URI, code, "구글"
+    )
     user_params = {
         "user_email": user.get("email"),
         "user_name": user.get("name"),
@@ -301,10 +321,7 @@ async def kakao_login(
         "response_type": "code",
     }
 
-    url = f"{KAKAO_AUTH_URL}?{urlencode(params)}"
-    response = RedirectResponse(url)
-    _remember_redirect_path(response, next or redirect)
-    return response
+    return _social_login_redirect(KAKAO_AUTH_URL, params, next, redirect)
 
 
 @router.get("/kakao/callback", summary="카카오 로그인 콜백")
@@ -313,30 +330,10 @@ async def kakao_login_callback(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            KAKAO_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": KAKAO_CLIENT_ID,
-                "client_secret": KAKAO_CLIENT_SECRET,
-                "redirect_uri": KAKAO_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-
-        token_data = token_res.json()
-        access_token = token_data.get("access_token")
-
-        if not access_token:
-            raise HTTPException(status_code=400, detail="카카오 토큰 발급 실패")
-
-        user_res = await client.get(
-            KAKAO_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json()
+    user = await _fetch_social_userinfo(
+        KAKAO_TOKEN_URL, KAKAO_USERINFO_URL, KAKAO_CLIENT_ID, KAKAO_CLIENT_SECRET,
+        KAKAO_REDIRECT_URI, code, "카카오"
+    )
     kakao_account = user.get("kakao_account") or {}
     user_email = kakao_account.get("email")
     user_provider_id = str(user.get("id"))
@@ -373,10 +370,7 @@ async def naver_login(
         "response_type": "code",
     }
 
-    url = f"{NAVER_AUTH_URL}?{urlencode(params)}"
-    response = RedirectResponse(url)
-    _remember_redirect_path(response, next or redirect)
-    return response
+    return _social_login_redirect(NAVER_AUTH_URL, params, next, redirect)
 
 
 @router.get("/naver/callback", summary="네이버 로그인 콜백")
@@ -385,30 +379,10 @@ async def naver_login_callback(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            NAVER_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": NAVER_CLIENT_ID,
-                "client_secret": NAVER_CLIENT_SECRET,
-                "redirect_uri": NAVER_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-
-        token_data = token_res.json()
-        access_token = token_data.get("access_token")
-
-        if not access_token:
-            raise HTTPException(status_code=400, detail="네이버 토큰 발급 실패")
-
-        user_res = await client.get(
-            NAVER_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json()
+    user = await _fetch_social_userinfo(
+        NAVER_TOKEN_URL, NAVER_USERINFO_URL, NAVER_CLIENT_ID, NAVER_CLIENT_SECRET,
+        NAVER_REDIRECT_URI, code, "네이버"
+    )
     naver_user = user.get("response") or {}
 
     user_params = {
@@ -421,22 +395,22 @@ async def naver_login_callback(
     return await _handle_social_login(user_params, auth_service, request)
 
 
-# 로그아웃
+# 로그아웃: access 토큰이 만료됐어도 쿠키에 남은 토큰으로 처리한다 (로그인 상태를 요구하지 않는다)
 @router.post(
     "/logout",
     summary="로그아웃",
     response_model=ApiResponseDTO,
 )
 async def logout(
+    request: Request,
     response: Response,
-    user_claims: UserClaimDTO = Depends(get_current_user),
-    tokens: JwtTokenDTO = Depends(get_tokens),
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    await auth_service.logout(user_claims.user_id, tokens)
-
-    response.delete_cookie("access_token")
-    response.delete_cookie("refresh_token")
+    await auth_service.logout(
+        request.cookies.get("access_token"),
+        request.cookies.get("refresh_token"),
+    )
+    _clear_auth_cookies(response)
 
     return ApiResponseDTO(
         success=True,
@@ -457,15 +431,7 @@ async def refresh(
     refresh_token = tokens.refresh_token
     try:
         access_token = await auth_service.refresh(refresh_token)
-
-        response.set_cookie(
-            key="access_token",
-            value=access_token,
-            httponly=True,
-            secure=False,
-            samesite="lax",
-            max_age=60 * 60 * 24
-        )
+        _set_access_cookie(response, access_token)
 
         return ApiResponseDTO(
             success=True,
@@ -473,8 +439,7 @@ async def refresh(
         )
 
     except Exception:
-        response.delete_cookie("access_token")
-        response.delete_cookie("refresh_token")
+        _clear_auth_cookies(response)
 
         return ApiResponseDTO(
             success=False,

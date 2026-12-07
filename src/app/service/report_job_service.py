@@ -7,7 +7,7 @@ import re
 import traceback
 import unicodedata
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 from fastapi import Depends, HTTPException, UploadFile, status
@@ -41,6 +41,8 @@ MAX_FILE_SIZE = 10 * 1024 * 1024            # 10MB (s3_api와 동일)
 ANALYSIS_OPTION_LIMIT = 20                  # 연결할 상권 분석 목록 최대 개수
 # 시작 전·실패·완료된 것만 삭제 가능 (진행 중인 검토는 백그라운드 작업이 돌고 있어서 막는다)
 DELETABLE_STATUSES = {ReportStatus.PENDING, ReportStatus.FAILED, ReportStatus.COMPLETED}
+# 검토 중 서버가 꺼지면 '처리 중'에 멈춰서 영원히 못 지우므로, 시작 후 이 시간이 지나도 처리 중이면 멈춘 것으로 보고 삭제를 허용한다
+STUCK_AFTER = timedelta(minutes=10)
 
 
 # 예외처리
@@ -198,8 +200,9 @@ class ReportJobService:
     async def delete_job(self, user_id: int, report_job_id: int) -> None:
         job = await self._get_owned_job(user_id, report_job_id)
 
-        if job.report_job_status not in DELETABLE_STATUSES:
-            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중인 요청은 삭제할 수 없습니다.")
+        is_stuck = datetime.now(timezone.utc) - job.report_job_created_at > STUCK_AFTER
+        if job.report_job_status not in DELETABLE_STATUSES and not is_stuck:
+            raise HTTPException(status.HTTP_409_CONFLICT, "검토가 진행 중인 요청은 삭제할 수 없습니다. 10분이 지나도 끝나지 않으면 삭제할 수 있어요.")
 
         # 원본 기획서 + 검토 보고서 PDF 파일을 S3에서 지운다 (완료된 검토는 보고서가 있음)
         file_paths = [job.report_job_file_path] + await self.report_job_repo.get_export_paths(report_job_id)
