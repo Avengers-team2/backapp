@@ -12,7 +12,7 @@ from app.dependencie.admin_dependency import require_admin
 
 # 관리자 글 관리 + 신고 처리 (전부 require_admin)
 # 공지 탭은 /admin/notices 를 사용
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 # 1. 글 목록 (GET /admin/posts?reported=true)
@@ -22,7 +22,6 @@ async def admin_get_posts(
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     reported: bool = Query(False, description="true면 처리 안 한 신고가 있는 글만 (신고된 글 탭)"),
     keyword: str | None = Query(None, description="제목·내용 검색어"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: AdminPostService = Depends(get_admin_post_service)
 ):
     data = await service.get_post_list(page, size, reported, keyword)
@@ -36,7 +35,6 @@ async def admin_get_reports(
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     status: PostReportStatus | None = Query(None, description="처리 상태 (없으면 전체, PENDING, RESOLVED, REJECTED)"),
     post_id: int | None = Query(None, description="특정 글의 신고만 보기"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: AdminPostService = Depends(get_admin_post_service)
 ):
     data = await service.get_report_list(page, size, status, post_id)

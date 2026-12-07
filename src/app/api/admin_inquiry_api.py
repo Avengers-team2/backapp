@@ -9,8 +9,8 @@ from app.schema.inquiry_schema import (
 from app.service.inquiry_service import InquiryService, get_inquiry_service
 from app.dependencie.admin_dependency import require_admin
 
-# 관리자용 문의 관리 (전부 require_admin)
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 # 1. 문의 목록 (GET /admin/inquiries?status=WAITING)
@@ -20,7 +20,6 @@ async def admin_get_inquiries(
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     status: InquiryStatus | None = Query(None, description="답변 상태 (없으면 전체, WAITING, ANSWERED)"),
     keyword: str | None = Query(None, description="제목·내용 검색어"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: InquiryService = Depends(get_inquiry_service)
 ):
     data = await service.get_inquiry_list(page, size, status, keyword)
@@ -34,7 +33,6 @@ async def admin_get_inquiries(
 @router.get("/{inquiry_id}", summary="[관리자] 문의 상세", response_model=ApiResponseDTO[InquiryAdminDetailResponseDTO])
 async def admin_get_inquiry(
     inquiry_id: int,
-    admin: AdminClaimDTO = Depends(require_admin),
     service: InquiryService = Depends(get_inquiry_service)
 ):
     data = await service.get_inquiry_detail(inquiry_id)
