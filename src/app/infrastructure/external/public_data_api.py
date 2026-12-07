@@ -39,7 +39,7 @@ def _row(**fields: Any) -> Row:
         "summary": None, "organization": None, "category": None,
         "targets": [], "career": [], "regions": [],
         "start_date": None, "end_date": None, "period_text": None,
-        "detail_url": None, "apply_url": None,
+        "detail_url": None, "apply_url": None, "nationwide": False,
     }
     base.update(fields)
     base["title"] = base["title"] or "(제목 없음)"
@@ -85,6 +85,7 @@ def _normalize_kstartup(i: dict) -> Row:
         targets=split_csv(i.get("aply_trgt")),
         career=split_csv(i.get("biz_enyy")),
         regions=to_regions(i.get("supt_regin")),
+        nationwide=to_regions(i.get("supt_regin")) == ["전국"],
         start_date=parse_date(i.get("pbanc_rcpt_bgng_dt")),
         end_date=parse_date(i.get("pbanc_rcpt_end_dt")),
         detail_url=i.get("detl_pg_url"),
@@ -193,6 +194,7 @@ def _normalize_gov24(i: dict) -> Row:
         category=i.get("서비스분야"),
         targets=split_csv(i.get("사용자구분")),
         regions=to_regions(organization) or ["전국"],
+        nationwide=i.get("소관기관유형") == "중앙행정기관",
         start_date=start,
         end_date=end,
         period_text=None if end else period,
@@ -233,6 +235,7 @@ def _normalize_fanfan(i: dict) -> Row:
         category=i.get("sprtBizTyNm"),
         targets=split_csv(i.get("sprtBizTrgtNm")),
         regions=to_regions(i.get("sprtBizCtpvNm")) or ["전국"],
+        nationwide="전국" in (i.get("sprtBizCtpvNm") or ""),
         start_date=parse_date(i.get("rcritBgngYmd")),
         end_date=parse_date(i.get("rcritEndYmd")),
         detail_url=i.get("sprtBizUrl"),

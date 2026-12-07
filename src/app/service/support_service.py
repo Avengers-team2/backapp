@@ -146,6 +146,8 @@ def _in_seoul(row: dict) -> bool:
     organization = row["organization"] or ""
     if any(name in title for name in OTHER_REGIONS):
         return False
+    if row.get("nationwide"):
+        return True
     if "서울" in row["regions"] or "서울" in title or "서울" in organization:
         return True
     return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
