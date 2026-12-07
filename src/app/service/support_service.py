@@ -77,7 +77,14 @@ _refreshing: asyncio.Task | None = None
 async def _refresh() -> None:
     global _rows, _fetched_at
     results = await collect_all()
-    rows = [row for source_rows in results.values() for row in source_rows]
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for source_rows in results.values():
+        for row in source_rows:
+            key = normalize(row["title"])
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
     if rows:
         _rows = rows
         _fetched_at = time.monotonic()
@@ -240,7 +247,7 @@ class SupportService:
 
         scored = [(r, *_score(r, status_words, specific_words, large_words)) for r in rows]
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [{**r, "_matched": True} for r, _, hit in scored if hit]
+        return [{**r, "_matched": hit} for r, _, hit in scored]
 
 
 def get_support_service(
