@@ -1,6 +1,7 @@
 import re
 
 from app.schema.report_compare_schema import AreaCompareHighlight, AreaCompareRow
+from app.util.report_finance_fit_util import quote_josa   # 인용문 뒤 이라고/라고
 from app.util.report_area_indicator_util import _main_customer, _peak_hour   # 상권 쪽 표시값 계산 재사용 (읽기 전용)
 
 # 상세 조건 비교 (group="detail"). 기획서 글에서 값을 규칙(정규식)으로 뽑아 저장된 상권 분석 값과 맞춰 본다.
@@ -44,7 +45,17 @@ CUSTOMER_WORDS = ("타깃", "타겟", "고객", "손님", "연령", "세대")   
 
 def _clip(line: str | None) -> str | None:
     line = (line or "").strip()
-    return line[:60] if line else None   # 기획서 원문 그대로, 60자 이내
+    if not line:
+        return None
+    if len(line) <= 60:
+        return line
+    for m in re.finditer(r"[.!?](?!\d)", line[:80]):   # 80자 안의 문장 끝(. ! ? 다.)이면 거기까지
+        if m.end() >= 10:
+            return line[:m.end()]
+    cut = line.rfind(" ", 0, 61)   # 없으면 60자 근처 띄어쓰기에서 (원문 단어는 그대로)
+    if cut <= 0:
+        cut = line.find(" ", 60)
+    return (line[:cut].rstrip() + "…") if cut > 0 else line
 
 def _lines(text: str, words: tuple[str, ...]) -> list[str]:
     return [ln for ln in text.splitlines() if any(w in ln for w in words)]
@@ -333,14 +344,16 @@ def _plan_only_row(key: str, text: str) -> dict:
 
 def _fix_text(r: dict, missing: list[str], asks: list[str]) -> str:
     quote = r.get("plan_quote") or r.get("plan_value") or ""
-    first = f'기획서는 "{quote}"라고 적었습니다.' if quote else "기획서에 해당 값이 있습니다."
+    first = f'기획서는 "{quote}"{quote_josa(quote)} 적었습니다.' if quote else "기획서에 해당 값이 있습니다."
     if r.get("verdict") == "NO_DATA":
         first += f" 상권 데이터의 {_josa(r['label'], '은', '는')} 보유한 데이터로 확인할 수 없습니다."
     elif r.get("analysis_number") is not None:
         first += f" 상권 데이터의 값은 {r['analysis_value']}입니다."
     names = ", ".join(missing[:-1] + [_josa(missing[-1], "이", "가")]) if len(missing) > 1 else _josa(missing[0], "이", "가")
     second = f"{names} 없어 {_josa(BASIS_PURPOSE.get(r['key'], '판단 근거'), '을', '를')} 확인하지 못했습니다."
-    third = ("고, ".join(a + " 적" for a in asks) + "어 주세요.") if len(asks) <= 2 else "빠진 항목을 기획서에 적어 주세요."
+    soft = r.get("verdict") == "MATCH"   # 숫자는 맞고 근거만 빠진 경우는 '보완하면 좋은 점' 톤
+    tail = "어 두면 더 좋아요." if soft else "어 주세요."
+    third = ("고, ".join(a + " 적" for a in asks) + tail) if len(asks) <= 2 else ("빠진 항목을 기획서에 적어 두면 더 좋아요." if soft else "빠진 항목을 기획서에 적어 주세요.")
     return " ".join((first, second, third))
 
 def _apply_basis(r: dict, text: str) -> dict:
@@ -352,8 +365,6 @@ def _apply_basis(r: dict, text: str) -> dict:
         return r
     missing = [n for n, _ in failed]
     r = {**r, "basis_missing": missing, "fix": _fix_text(r, missing, [a for _, a in failed])}
-    if r["verdict"] == "MATCH":
-        r["verdict"] = "DIFF"   # 숫자는 적합해도 근거가 빠졌으면 검토 필요
     return r
 
 def build_detail_comparison(

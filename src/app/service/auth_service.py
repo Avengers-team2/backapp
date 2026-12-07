@@ -199,13 +199,19 @@ class AuthService:
 
         return user.model_copy(update=update_data)
 
-    # 로그아웃
-    async def logout(self, user_id: int, tokens: JwtTokenDTO) -> None:
-        # 1. 블랙리스트에 access_token 등록
-        if tokens.access_token:
-            await self.save_blacklisted_token(tokens.access_token)
-        # 2. redis에 저장된 refresh_token 삭제
-        await self.delete_refresh_token(user_id)
+    # 로그아웃: access 토큰이 만료됐어도 refresh 토큰만 있으면 된다.
+    # 토큰이 이미 깨졌거나 없으면 할 일이 없으므로 조용히 끝낸다 (쿠키 삭제는 API 에서 한다)
+    async def logout(self, access_token: str | None, refresh_token: str | None) -> None:
+        # 1. 블랙리스트에 access_token 등록 (남아 있는 access 토큰으로 계속 접근하지 못하게)
+        if access_token:
+            await self.save_blacklisted_token(access_token)
+        # 2. redis에 저장된 refresh_token 삭제 (재발급 막기)
+        if refresh_token:
+            try:
+                user_id = parse_token(refresh_token).user_id
+            except Exception:
+                return
+            await self.delete_refresh_token(user_id)
 
     # refresh -> access 재발급
     async def refresh(self, refresh_token: str) -> str:

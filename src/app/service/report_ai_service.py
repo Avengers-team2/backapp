@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import get_args
 from app.infrastructure.llm import get_llm
@@ -120,6 +121,74 @@ def cap_profit_score_when_missing(items: list[ItemReview], checks) -> None:
             item.score = PROFIT_MAX_SCORE_WHEN_MISMATCH
 
 
+# ─────────────────────────────────────────
+# 사업계획서 여부 판단 (모델 모드용)
+#  문단 분류 모델은 어떤 글이든 6개 항목 중 하나로 나눠 담기 때문에, 모델 결과만으로는 사업계획서가 아닌 문서를 거를 수 없다.
+#  그래서 아래 기준 중 2개 이상에 해당하면 사업계획서가 아닌 것으로 보고 UNAVAILABLE 로 돌려보낸다. (Gemini 모드의 UNAVAILABLE 과 같은 처리)
+#   1) 6개 항목 키워드(SECTION_KEYWORDS)가 글 전체에 나오는 항목이 PLAN_MIN_ITEM_WORDS 개 미만
+#   2) 사업계획서 핵심어(PLAN_CORE_TERMS)가 PLAN_MIN_CORE_TERMS 종류 미만
+#   3) 서로 다른 금액·비율 숫자(예: 1,200만 원, 35%)가 PLAN_MIN_NUMBERS 개 미만 (같은 값 반복은 1개로 센다)
+#   4) 문서 형태가 회의록·대화 같음 (doc_form): 줄 맨 앞의 '참석자 N'·'00:01' 표기가 PLAN_MAX_MEETING_MARKS 번 이상이거나,
+#      말투 문장(-거예요·-잖아요·-죠 등)이 PLAN_MIN_SPOKEN_SENTENCES 문장 이상이면서 전체의 PLAN_MAX_SPOKEN_RATIO 이상
+#   5) 모델이 문단을 찾은 항목이 PLAN_MIN_MODEL_ITEMS 개 미만 (모델을 돌린 뒤에만 확인)
+# ─────────────────────────────────────────
+PLAN_MIN_ITEM_WORDS = 4   # 3→4. 확인한 정상 기획서는 모두 6개 항목이 나와 여유가 크다
+PLAN_MIN_CORE_TERMS = 2
+PLAN_MIN_NUMBERS = 3
+PLAN_MIN_MODEL_ITEMS = 3
+PLAN_MAX_MEETING_MARKS = 5      # 줄 맨 앞 '참석자 N'·'00:01' 표기가 이만큼 이상이면 회의록 (영업시간 같은 문장 속 시간은 세지 않음)
+PLAN_MIN_SPOKEN_SENTENCES = 10  # 말투 비율은 문장이 이만큼 이상일 때만 본다 (짧은 글 오판 방지)
+PLAN_MAX_SPOKEN_RATIO = 0.3     # 말투 문장이 전체의 이 비율 이상이면 대화체 (기획서는 -합니다·-함 체라 거의 0)
+PLAN_FAIL_LIMIT = 2   # 위 기준 중 이만큼 이상 해당하면 사업계획서가 아닌 것으로 본다
+# 사업계획서에만 나오는 말 (상권·업종·사업 계획 같은 흔한 말은 일부러 뺐다)
+PLAN_CORE_TERMS = ["사업 개요", "사업개요", "사업 아이템", "사업아이템", "창업 동기", "창업동기", "목표 고객", "경쟁", "차별화",
+                   "초기 투자", "초기투자", "자금 조달", "자금조달", "손익분기", "마케팅 전략", "운영 계획", "객단가"]
+PLAN_NUMBER_PATTERN = re.compile(r"\d[\d,\.]*\s*(?:억\s*원|만\s*원|천\s*원|원|%|퍼센트)")
+PLAN_MEETING_MARK_PATTERN = re.compile(r"^\s*\[?(?:참석자\s*\d+|\d{1,2}:\d{2}(?::\d{2})?)\]?", re.MULTILINE)
+PLAN_SPOKEN_ENDING_PATTERN = re.compile(r"(?:거예요|잖아요|거든요|네요|는데요|죠|했어요|이에요|예요)[\s\.\?\!]*$")
+PLAN_UNAVAILABLE_REASON = "올리신 문서에서 사업계획서의 주요 항목을 찾지 못했습니다."
+PLAN_UNAVAILABLE_GUIDE = "사업 아이템, 고객, 매출·비용 계획이 담긴 사업계획서를 올려 주세요."
+
+
+def plan_text_signals(text: str) -> dict[str, int | float]:
+    body = "\n".join(line for line in text.splitlines() if not line.startswith("[p."))
+    item_words = sum(1 for words in SECTION_KEYWORDS.values() if any(word in body for word in words))
+    core_terms = sum(1 for term in PLAN_CORE_TERMS if term in body)
+    numbers = len({re.sub(r"\s", "", m) for m in PLAN_NUMBER_PATTERN.findall(body)})   # 서로 다른 값만 센다
+    meeting_marks = len(PLAN_MEETING_MARK_PATTERN.findall(body))
+    sentences = [s.strip() for s in re.split(r"(?<=[\.\?\!])\s+|\n+", body) if s.strip()]
+    spoken = sum(1 for s in sentences if PLAN_SPOKEN_ENDING_PATTERN.search(s))
+    spoken_ratio = round(spoken / len(sentences), 2) if len(sentences) >= PLAN_MIN_SPOKEN_SENTENCES else 0.0
+    return {"item_words": item_words, "core_terms": core_terms, "numbers": numbers,
+            "meeting_marks": meeting_marks, "spoken_ratio": spoken_ratio}
+
+
+def plan_failed_criteria(signals: dict, model_items: int | None = None) -> list[str]:
+    failed = []
+    if signals["item_words"] < PLAN_MIN_ITEM_WORDS:
+        failed.append("item_words")
+    if signals["core_terms"] < PLAN_MIN_CORE_TERMS:
+        failed.append("core_terms")
+    if signals["numbers"] < PLAN_MIN_NUMBERS:
+        failed.append("numbers")
+    if signals["meeting_marks"] >= PLAN_MAX_MEETING_MARKS or signals["spoken_ratio"] >= PLAN_MAX_SPOKEN_RATIO:
+        failed.append("doc_form")
+    if model_items is not None and model_items < PLAN_MIN_MODEL_ITEMS:
+        failed.append("model_items")
+    return failed
+
+
+def looks_like_business_plan(text: str) -> bool:
+    # 글자 신호(항목 키워드·핵심어·금액 숫자)만으로 본 간단한 판단. 모델·Gemini 를 부르지 않아서 빠르다.
+    return len(plan_failed_criteria(plan_text_signals(text))) < PLAN_FAIL_LIMIT
+
+
+def plan_unavailable_result() -> ReportAiResult:
+    llm_output = ReportAiLlmOutput(status="UNAVAILABLE", unavailable_reason=PLAN_UNAVAILABLE_REASON,
+                                   guide=PLAN_UNAVAILABLE_GUIDE)
+    return ReportAiResult(llm=llm_output, prompt_version=MODEL_VERSION)
+
+
 async def analyze_report_with_model(text: str) -> ReportAiResult:
     # torch·transformers가 없는 환경에서도 서버가 켜지도록 모델 모드일 때만 불러온다
     from app.infrastructure.paragraph_model import predict_paragraphs
@@ -128,7 +197,21 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
     if not paragraphs:
         raise ValueError("문단을 찾지 못했습니다")
 
+    # 사업계획서가 아닌 문서는 모델을 돌리기 전에 먼저 걸러낸다 (시간·Gemini 호출 절약)
+    signals = plan_text_signals(text)
+    failed = plan_failed_criteria(signals)
+    if len(failed) >= PLAN_FAIL_LIMIT:
+        print(f"[REPORT_NOT_PLAN] 사업계획서 아님(모델 호출 전) signals={signals} failed={failed}")
+        return plan_unavailable_result()
+
     preds = await asyncio.to_thread(predict_paragraphs, [para for _, _, para in paragraphs])
+
+    # 모델 결과까지 합쳐 한 번 더 확인 (문단이 잡힌 항목 수)
+    model_items = len({label for label, _ in preds if label in ITEM_KEY_ORDER})
+    failed = plan_failed_criteria(signals, model_items)
+    if len(failed) >= PLAN_FAIL_LIMIT:
+        print(f"[REPORT_NOT_PLAN] 사업계획서 아님(모델 호출 후) signals={signals} model_items={model_items} failed={failed}")
+        return plan_unavailable_result()
     sections = " ".join(section for _, section, _ in paragraphs)
 
     items = []
@@ -178,7 +261,8 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
 
     finance, finance_source = await extract_finance_for_model(text, paragraphs)
 
-    summary_head = f"문단 분류 모델로 항목별 관련 문단을 확인한 간이 검토 결과입니다. (재무 수치: {finance_source})"
+    print(f"[report_ai] 재무 수치 추출 방식: {finance_source}")   # 내부 정보라 화면·PDF에는 싣지 않는다
+    summary_head = "문단 분류 모델로 항목별 관련 문단을 확인한 간이 검토 결과입니다."
     llm_output = ReportAiLlmOutput(status="OK", summary=summary_head,
                                    items=items, finance=finance, suggestions=suggestions)
 
