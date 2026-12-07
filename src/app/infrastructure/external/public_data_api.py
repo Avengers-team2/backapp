@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import xml.etree.ElementTree as ET
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ KSTARTUP_URL = "https://apis.data.go.kr/B552735/kisedKstartupService01/getAnnoun
 MSS_URL = "https://apis.data.go.kr/1421000/mssBizService_v2/getbizList_v2"
 BIZINFO_URL = "https://apis.data.go.kr/1421000/bizinfo/pblancBsnsService"
 MSS_PAGE_SIZE = 100
+MSS_MAX_PAGES = 20
 
 Row = dict[str, Any]
 
@@ -88,18 +90,18 @@ def _normalize_kstartup(i: dict) -> Row:
 
 
 async def fetch_mss(client: httpx.AsyncClient) -> list[Row]:
+    today = date.today()
     rows: list[Row] = []
-    page = 1
-    while True:
+    for page in range(1, MSS_MAX_PAGES + 1):
         res = await client.get(MSS_URL, params={
             "serviceKey": DATA_GO_KR_API_KEY,
             "pageNo": page, "numOfRows": MSS_PAGE_SIZE,
         })
         items = _xml_items_or_raise(res, "mss")
-        rows.extend(r for r in (_normalize_mss(i) for i in items) if r["end_date"])
-        if len(items) < MSS_PAGE_SIZE:
+        open_rows = [r for r in (_normalize_mss(i) for i in items) if r["end_date"] and r["end_date"] >= today]
+        rows.extend(open_rows)
+        if len(items) < MSS_PAGE_SIZE or not open_rows:
             break
-        page += 1
     return rows
 
 
