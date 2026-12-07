@@ -7,6 +7,7 @@ from app.infrastructure.external.public_data_api import CollectError
 from app.repository.support_bookmark_repository import SupportBookmarkRepository, get_support_bookmark_repository
 from app.schema.support_schema import MySupportBookmarkDTO, SupportBookmarkStatusDTO
 from app.service.support_service import load_programs
+from app.util.support_util import normalize
 
 KSTARTUP_DETAIL_URL = "https://www.k-startup.go.kr/web/contents/bizpbanc-ongoing.do?schM=view&pbancSn="
 
@@ -50,29 +51,38 @@ class SupportBookmarkService:
         bookmarks = await self.repo.list_bookmarks(user_id)
         index = await _program_index()
         today = date.today()
-        word = "".join(keyword.split()).lower()
+        word = normalize(keyword)
         items: list[MySupportBookmarkDTO] = []
 
         for b in bookmarks:
             source, source_id = b.bookmark_program_source, b.bookmark_program_id
             program = index.get((source, source_id))
-            end_date = program["end_date"] if program else b.bookmark_deadline_date
-            item = MySupportBookmarkDTO(
+            if program:
+                info = {
+                    "title": program["title"],
+                    "organization": program["organization"],
+                    "category": program["category"],
+                    "start_date": program["start_date"],
+                    "end_date": program["end_date"],
+                    "detail_url": program["detail_url"] or program["apply_url"],
+                }
+            else:
+                info = {
+                    "title": "공고 정보를 불러올 수 없어요",
+                    "end_date": b.bookmark_deadline_date,
+                    "detail_url": _fallback_url(source, source_id),
+                }
+            if word and word not in normalize(f"{info['title']}{info.get('organization') or ''}"):
+                continue
+            end_date = info["end_date"]
+            items.append(MySupportBookmarkDTO(
                 bookmark_id=b.bookmark_id,
                 source=source,
                 source_id=source_id,
-                title=program["title"] if program else "공고 정보를 불러올 수 없어요",
-                organization=program["organization"] if program else None,
-                category=program["category"] if program else None,
-                start_date=program["start_date"] if program else None,
-                end_date=end_date,
                 dday=(end_date - today).days if end_date else None,
-                detail_url=(program["detail_url"] or program["apply_url"]) if program else _fallback_url(source, source_id),
                 is_available=program is not None,
-            )
-            if word and word not in "".join(f"{item.title}{item.organization or ''}".split()).lower():
-                continue
-            items.append(item)
+                **info,
+            ))
 
         return items
 
