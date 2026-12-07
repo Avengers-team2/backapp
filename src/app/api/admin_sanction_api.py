@@ -15,7 +15,8 @@ from app.dependencie.admin_dependency import require_admin
 
 # 관리자 '제재 회원' 카테고리 (전부 require_admin)
 # 경고 주기는 글 기준이라 /admin/posts/{post_id}/warnings 에 있음
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 # 1. 제재 회원 목록 (GET /admin/sanctions?status=SUSPENDED)
@@ -25,7 +26,6 @@ async def admin_get_sanction_users(
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     status: SanctionStatusFilter = Query(SanctionStatusFilter.ALL, description="ALL, WARNED(경고 중), SUSPENDED(기간 정지), PERMANENT(영구정지)"),
     keyword: str | None = Query(None, description="닉네임·이메일 검색어"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: UserSanctionService = Depends(get_user_sanction_service)
 ):
     data = await service.get_sanction_users(page, size, status, keyword)
@@ -36,7 +36,6 @@ async def admin_get_sanction_users(
 @router.get("/{user_id}", summary="[관리자] 제재 회원 상세", response_model=ApiResponseDTO[SanctionUserDetailDTO])
 async def admin_get_sanction_user(
     user_id: int,
-    admin: AdminClaimDTO = Depends(require_admin),
     service: UserSanctionService = Depends(get_user_sanction_service)
 ):
     data = await service.get_sanction_user_detail(user_id)

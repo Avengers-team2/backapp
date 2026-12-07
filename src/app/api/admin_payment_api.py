@@ -7,8 +7,8 @@ from app.schema.admin_payment_schema import AdminPaymentResponseDTO
 from app.service.admin_payment_service import AdminPaymentService, get_admin_payment_service
 from app.dependencie.admin_dependency import require_admin
 
-# 관리자 결제 관리 (조회만, require_admin)
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 # 1. 결제 목록 (GET /admin/payments?status=PAID)
@@ -18,7 +18,6 @@ async def admin_get_payments(
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     status: PaymentStatus | None = Query(None, description="결제 상태 (없으면 전체, READY, PAID, FAILED, CANCELED)"),
     keyword: str | None = Query(None, description="주문번호·닉네임·이메일 검색어"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: AdminPaymentService = Depends(get_admin_payment_service)
 ):
     data = await service.get_payment_list(page, size, status, keyword)

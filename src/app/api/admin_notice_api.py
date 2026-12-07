@@ -9,7 +9,8 @@ from app.service.notice_service import NoticeService, get_notice_service
 from app.dependencie.admin_dependency import require_admin
 
 # 관리자용 공지 관리 (전부 require_admin)
-router = APIRouter()
+
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 # 1. 공지 목록 (GET /admin/notices)
@@ -18,7 +19,6 @@ async def admin_get_notices(
     page: int = Query(1, ge=1, description="페이지 번호"),
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
     keyword: str | None = Query(None, description="제목·내용 검색어"),
-    admin: AdminClaimDTO = Depends(require_admin),
     service: NoticeService = Depends(get_notice_service)
 ):
     data = await service.get_notice_list(page, size, keyword)
@@ -29,7 +29,6 @@ async def admin_get_notices(
 @router.get("/{notice_id}", summary="[관리자] 공지 상세", response_model=ApiResponseDTO[NoticeDetailResponseDTO])
 async def admin_get_notice(
     notice_id: int,
-    admin: AdminClaimDTO = Depends(require_admin),
     service: NoticeService = Depends(get_notice_service)
 ):
     data = await service.get_notice_detail(notice_id, increase_view=False)
@@ -52,7 +51,6 @@ async def admin_create_notice(
 async def admin_update_notice(
     notice_id: int,
     notice: NoticeUpdateDTO,
-    admin: AdminClaimDTO = Depends(require_admin),
     service: NoticeService = Depends(get_notice_service)
 ):
     await service.update_notice(notice_id, notice)
@@ -63,7 +61,6 @@ async def admin_update_notice(
 @router.delete("/{notice_id}", summary="[관리자] 공지 삭제", response_model=ApiResponseDTO[None])
 async def admin_delete_notice(
     notice_id: int,
-    admin: AdminClaimDTO = Depends(require_admin),
     service: NoticeService = Depends(get_notice_service)
 ):
     await service.delete_notice(notice_id)
