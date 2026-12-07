@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel  # JS 카멜 -> Snake로 변경해서 받기
 
 from app.enum.user_enum import UserProvider
@@ -126,3 +126,9 @@ class UserResponseDTO(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# 회원 탈퇴 본인 확인 (POST /users/me/withdraw)
+class WithdrawRequestDTO(BaseModel):
+    code: str | None = Field(default=None, min_length=6, max_length=6)  # 소셜 회원: 메일로 받은 인증번호
+    password: str | None = None                                        # 일반 회원: 비밀번호
