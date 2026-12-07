@@ -42,6 +42,28 @@ async def search_areas(
     )
 
 
+# 지도 화면 범위 안의 상권 폴리곤을 미리 받는다 (호버 시 서버 왕복을 줄이기 위함)
+@router.get(
+    "/areas/in-bounds",
+    summary="지도 범위 안의 상권 폴리곤 미리 조회",
+    response_model=ApiResponseDTO
+)
+async def areas_in_bounds(
+    south: float = Query(..., ge=-90, le=90, description="지도 남쪽 위도"),
+    west: float = Query(..., ge=-180, le=180, description="지도 서쪽 경도"),
+    north: float = Query(..., ge=-90, le=90, description="지도 북쪽 위도"),
+    east: float = Query(..., ge=-180, le=180, description="지도 동쪽 경도"),
+    limit: int = Query(300, ge=1, le=1000, description="한 번에 줄 최대 상권 수"),
+    analysis_service: AnalysisService = Depends(get_analysis_service)
+):
+    result = analysis_service.get_areas_in_bounds(south, west, north, east, limit)
+    return ApiResponseDTO(
+        success=True,
+        message="지도 범위 상권 조회 성공",
+        data=result
+    )
+
+
 # 좌표로 상권 폴리곤 찾기 (지도에 상권 영역 표시)
 # 주소 → 좌표 변환은 프론트(카카오 지도 장소검색)가 하고, 여기서는 좌표만 받는다.
 @router.get(

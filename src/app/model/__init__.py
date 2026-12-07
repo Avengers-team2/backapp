@@ -18,3 +18,5 @@ from .report_job_model import ReportJob
 from .subscription_model import Subscription
 from .support_bookmark_model import SupportBookmark
 from .user_model import User
+from .user_sanction_model import UserSanction
+from .user_warning_model import UserWarningRecord

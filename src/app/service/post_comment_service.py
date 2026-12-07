@@ -2,15 +2,19 @@ from fastapi import Depends, HTTPException, status
 from app.repository.post_comment_repository import CommentRepository, get_comment_repository
 from app.repository.post_repository import PostRepository, get_post_repository
 from app.schema.post_comment_schema import CommentCreateDTO, CommentUpdateDTO
+from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
+from app.service.user_sanction_service import ensure_can_write
 
 
 class CommentService:
-    def __init__(self, comment_repo: CommentRepository, post_repo: PostRepository):
+    def __init__(self, comment_repo: CommentRepository, post_repo: PostRepository, sanction_repo: UserSanctionRepository):
         self.comment_repo = comment_repo
         self.post_repo = post_repo
+        self.sanction_repo = sanction_repo
 
 
     async def create_comment(self, post_id: int, user_id: int, comment_dto: CommentCreateDTO) -> int:
+        await ensure_can_write(self.sanction_repo, user_id)  # 경고 누적 정지 중이면 403
         content = _clean_comment_content(comment_dto.comment_content)
 
         # 게시글이 있는지 확인
@@ -60,9 +64,10 @@ class CommentService:
 
 def get_comment_service(
         comment_repository: CommentRepository = Depends(get_comment_repository),
-        post_repository: PostRepository = Depends(get_post_repository)
+        post_repository: PostRepository = Depends(get_post_repository),
+        sanction_repository: UserSanctionRepository = Depends(get_user_sanction_repository)
     ):
-    return CommentService(comment_repository, post_repository)
+    return CommentService(comment_repository, post_repository, sanction_repository)
 
 
 # ===== 공통 함수 =====

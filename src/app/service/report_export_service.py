@@ -145,6 +145,12 @@ class ReportExportService:
             except Exception:
                 pass
 
+        # 검토 때 저장해 둔 재무 점검 적합성 (예전 결과면 없음 → fit 은 null)
+        fit_by_label = {
+            f["label"]: {k: f.get(k) for k in ("fit", "fit_reason", "fix")}
+            for f in (export.export_result_json.get("finance_fit") or []) if isinstance(f, dict) and "label" in f
+        }
+
         return ReportResultDTO(
             report_job_id=report_job_id,
             file_name=job.report_job_file_name,
@@ -157,7 +163,10 @@ class ReportExportService:
             key_strengths=llm.key_strengths,
             items=items,
             suggestions=[ReportResultSuggestionDTO(**s.model_dump()) for s in llm.suggestions],
-            finance_checks=[ReportResultFinanceDTO(**c.model_dump()) for c in result.finance_checks],
+            finance_checks=[
+                ReportResultFinanceDTO(**c.model_dump(), **fit_by_label.get(c.label, {}))
+                for c in result.finance_checks
+            ],
             final_opinion=llm.final_opinion,
             pdf_file_name=os.path.basename(export.export_file_path),
             pdf_size=pdf_size,

@@ -3,6 +3,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import traceback
 import unicodedata
 import uuid
@@ -26,6 +27,7 @@ from app.util.report_area_compare_util import build_detail_comparison
 from app.util.report_analysis_util import analysis_summary, industry_name
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
+from app.util.report_finance_fit_util import build_finance_fit
 from app.util.report_score_util import apply_finance_cap
 from app.util.report_text_util import extract_report_text, has_enough_text
 from app.util.trdar_util import find_trdar
@@ -253,13 +255,28 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
                 raise ReviewFailed(f"{result.llm.unavailable_reason} {result.llm.guide}".strip()
                                    or "사업계획서로 검토할 수 없는 문서입니다.")
 
-            # 3단계: 검토 결과 정리 → 검토 보고서 PDF 만들기 → S3 저장 → report_export 기록
+            # 3단계: 검토 결과 정리 → 상권 비교·재무 적합성 계산 → 검토 보고서 PDF 만들기 → S3 저장 → report_export 기록
+            #  (PDF 에 두 값이 들어가야 해서 PDF 보다 먼저 계산한다)
             await repo.update_status(report_job_id, ReportStatus.SUMMARIZING)
             result = apply_finance_cap(result)   # 재무 불일치 시 수익성 최대 '보통' (합의 기준)
-            export_key = await save_report_pdf(s3_service, result, job.report_job_file_name)
             result_json = result.model_dump(mode="json")
             # 연결한 상권 분석이 있으면 상권 비교를 같이 저장한다. (실패해도 검토는 계속, 없으면 None)
-            result_json["area_comparison"] = await build_area_comparison(db, job, text)
+            area_comparison = await build_area_comparison(db, job, text)
+            result_json["area_comparison"] = area_comparison
+            # 재무 점검의 내용 기준 적합성 (기획서 글이 필요해서 검토 때 계산해 둔다. 실패해도 검토는 계속, 값은 None)
+            finance_fit = None
+            try:
+                finance_fit = build_finance_fit(result.llm.finance, result.finance_checks, text)
+            except Exception:
+                traceback.print_exc()
+            result_json["finance_fit"] = finance_fit
+            # 한계 안내용 상권 자료 기준 분기 (상권을 연결하지 않았으면 None)
+            data_quarter = await area_data_quarter(db, job) if area_comparison else None
+            export_key = await save_report_pdf(
+                s3_service, result, job.report_job_file_name,
+                finance_fit=finance_fit, area_comparison=area_comparison,
+                data_source=AREA_DATA_SOURCE, data_quarter=data_quarter,
+            )
             await export_repo.create_export(report_job_id, export_key, result_json)
 
             await repo.update_status(report_job_id, ReportStatus.COMPLETED)
@@ -326,9 +343,37 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
         return None
 
 
+# 한계 안내에 쓸 상권 자료 출처 이름. 상권 수치(매출·점포 등)의 출처 이름이 코드·설정 어디에도 정해져 있지 않아서
+# 추측하지 않고 None 으로 둔다 (None 이면 PDF 에서 '출처의 기준 분기 자료' 문장을 뺀다). 확정되면 여기에 넣는다.
+AREA_DATA_SOURCE: str | None = None
+
+
+# 연결한 상권 분석의 자료 기준 분기 (analysis_data_quarter, 예: "20253" → "2025년 3분기"). 없거나 못 읽으면 None
+async def area_data_quarter(db, job: ReportJob) -> str | None:
+    if job.report_job_analysis_id is None:
+        return None
+    try:
+        found = await ReportAnalysisRepository(db).get_owned(job.report_job_analysis_id, job.user_id)
+        quarter = getattr(found[0], "analysis_data_quarter", None) if found else None
+        quarter = str(quarter).strip() if quarter else None
+        if quarter and re.fullmatch(r"\d{4}[1-4]", quarter):
+            return f"{quarter[:4]}년 {quarter[4]}분기"
+        return quarter or None
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 # 검토 결과로 보고서 PDF를 만들어 S3에 올리고, 저장된 S3 경로(key)를 돌려준다.
-async def save_report_pdf(s3_service: S3Service, result, source_file_name: str) -> str:
-    pdf_bytes = await asyncio.to_thread(build_report_pdf, result, source_file_name)
+#  finance_fit · area_comparison · data_source · data_quarter 는 보고서 PDF 의 재무 적합성·상권 비교·한계 안내용 (없으면 None)
+async def save_report_pdf(s3_service: S3Service, result, source_file_name: str,
+                          finance_fit=None, area_comparison=None,
+                          data_source: str | None = None, data_quarter: str | None = None) -> str:
+    pdf_bytes = await asyncio.to_thread(
+        build_report_pdf, result, source_file_name,
+        finance_fit=finance_fit, area_comparison=area_comparison,
+        data_source=data_source, data_quarter=data_quarter,
+    )
 
     stem = os.path.splitext(source_file_name)[0]
     today = datetime.now().strftime("%Y/%m/%d")
