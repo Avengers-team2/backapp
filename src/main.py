@@ -10,6 +10,7 @@ import app.model
 from app.infrastructure.external.franchise_api import preload_brands
 from app.service.support_service import preload_programs
 from app.model.analysis_input import ANALYSIS_INPUT_MIGRATIONS
+from app.model.report_job_model import REPORT_JOB_MIGRATIONS
 from sqlalchemy import text
 
 from app.api import (
@@ -36,6 +37,15 @@ from app.api import (
     admin_sanction_api
 )
 
+async def preload_ocr_reader():
+    try:
+        from app.util.report_ocr_util import _get_reader, is_ocr_available
+        if is_ocr_available():
+            await asyncio.to_thread(_get_reader)
+    except Exception as e:
+        print(f"OCR 모델 미리 불러오기 실패(검토 때 다시 시도): {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 비동기 연결
@@ -43,6 +53,8 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
         # create_all 은 이미 있는 테이블을 고치지 않으므로, 새 열·길이 변경을 여기서 맞춘다 (여러 번 실행해도 안전)
         for stmt in ANALYSIS_INPUT_MIGRATIONS:
+            await conn.execute(text(stmt))
+        for stmt in REPORT_JOB_MIGRATIONS:
             await conn.execute(text(stmt))
         print("PostgreSQL 연결 성공!")
 
@@ -54,11 +66,13 @@ async def lifespan(app: FastAPI):
 
             brand_task = asyncio.create_task(preload_brands())
             support_task = asyncio.create_task(preload_programs())
+            ocr_task = asyncio.create_task(preload_ocr_reader())   # OCR 모델 미리 불러오기 (실패해도 서버는 계속 실행)
 
             # 4. 전이학습 모델 로드
             yield
             brand_task.cancel()
             support_task.cancel()
+            ocr_task.cancel()
 
 app = FastAPI(
     lifespan=lifespan,

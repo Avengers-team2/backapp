@@ -112,7 +112,7 @@ def split_pdf_text(text: str) -> list[tuple[str, str]]:
 PAGE_PATTERN = re.compile(r"\[p\.(\d+)\]\n?")
 
 def split_report_paragraphs(text: str) -> list[tuple[int | None, str, str]]:
-    if not text.startswith("[p."): 
+    if not text.startswith("[p."):
         result = []
         for p in split_text(text):
             result.append((None, "", p))
