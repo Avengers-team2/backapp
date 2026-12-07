@@ -4,7 +4,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 # PostgreSQL의 Base를 상속받아서 서버가 켜질 때 동기화시킨다.
 from app.infrastructure.postgresql import Base
-from typing import TYPE_CHECKING
  
 
 class SupportBookmark(Base):
