@@ -240,7 +240,7 @@ class SupportService:
 
         scored = [(r, *_score(r, status_words, specific_words, large_words)) for r in rows]
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [{**r, "_matched": hit} for r, _, hit in scored]
+        return [{**r, "_matched": True} for r, _, hit in scored if hit]
 
 
 def get_support_service(
