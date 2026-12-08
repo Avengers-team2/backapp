@@ -3,7 +3,6 @@ from .analysis_input import AnalysisInput
 from .analysis_model import Analysis
 from .area_context_model import AreaContextStat, RightsPremiumStat
 from .area_industry_stat_model import AreaIndustryStat
-from .default_model import Default
 from .inquiry_model import Inquiry
 from .notice_model import Notice
 from .payment_model import Payment
@@ -19,4 +18,4 @@ from .subscription_model import Subscription
 from .support_bookmark_model import SupportBookmark
 from .user_model import User
 from .user_sanction_model import UserSanction
-from .user_warning_model import UserWarningRecord
+from .user_warning_model import UserWarningRecord
