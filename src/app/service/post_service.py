@@ -12,6 +12,7 @@ from app.schema.post_bookmark_schema import PostBookmarkStatusResponseDTO
 from app.service.post_image_service import PostImageService, get_post_image_service
 from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
 from app.service.user_sanction_service import ensure_can_write
+from app.util.profanity_util import mask_profanity
 
 
 class PostService:
@@ -26,6 +27,10 @@ class PostService:
     async def create_post(self, user_id: int, post: PostCreateDTO) -> int:
         await ensure_can_write(self.sanction_repo, user_id)  # 경고 누적 정지 중이면 403
         _check_writable_category(post.post_category)
+        post = post.model_copy(update={
+            "post_title": mask_profanity(post.post_title),
+            "post_content": mask_profanity(post.post_content),
+        })  # 욕설은 * 로 가려서 저장
         new_post_id = await self.post_repo.create_post(user_id, post)
         await self.image_service.save_images(new_post_id, post.post_image_urls)
         return new_post_id
@@ -119,6 +124,8 @@ class PostService:
         await _get_owned_post(self.post_repo, post_id, user_id, "본인 글만 수정할 수 있습니다")
 
         update_data = update_dto.model_dump(exclude={"post_image_urls"})   # 사진은 post_image 테이블에 따로 저장
+        update_data["post_title"] = mask_profanity(update_data["post_title"])  # 욕설은 * 로 가려서 저장
+        update_data["post_content"] = mask_profanity(update_data["post_content"])
         updated_id = await self.post_repo.update_post(post_id, update_data)
 
         if updated_id is None:
