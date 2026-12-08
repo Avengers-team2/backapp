@@ -4,13 +4,16 @@ from app.repository.post_repository import PostRepository, get_post_repository
 from app.schema.post_comment_schema import CommentCreateDTO, CommentUpdateDTO
 from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
 from app.service.user_sanction_service import ensure_can_write
+from app.service.notification_service import NotificationService, get_notification_service, KIND_COMMENT, KIND_REPLY
 
 
 class CommentService:
-    def __init__(self, comment_repo: CommentRepository, post_repo: PostRepository, sanction_repo: UserSanctionRepository):
+    def __init__(self, comment_repo: CommentRepository, post_repo: PostRepository, sanction_repo: UserSanctionRepository,
+                 notification_service: NotificationService | None = None):
         self.comment_repo = comment_repo
         self.post_repo = post_repo
         self.sanction_repo = sanction_repo
+        self.notification_service = notification_service
 
 
     async def create_comment(self, post_id: int, user_id: int, comment_dto: CommentCreateDTO) -> int:
@@ -35,6 +38,17 @@ class CommentService:
             comment_content=content,
             parent_comment_id=parent_comment_id
         )
+
+        # 알림: 답글이면 댓글 쓴 사람에게(REPLY), 일반 댓글이면 글쓴이에게(COMMENT). 수정은 알림 없음.
+        if self.notification_service is not None:
+            post = await self.post_repo.get_by_id(post_id)
+            if post is not None:
+                if parent_comment_id is None:
+                    await self.notification_service.notify(post.user_id, user_id, KIND_COMMENT, post_id, post.post_title)
+                else:
+                    parent = await self.comment_repo.get_by_id(parent_comment_id)
+                    if parent is not None:
+                        await self.notification_service.notify(parent.user_id, user_id, KIND_REPLY, post_id, post.post_title)
         return new_comment_id
 
 
@@ -65,9 +79,10 @@ class CommentService:
 def get_comment_service(
         comment_repository: CommentRepository = Depends(get_comment_repository),
         post_repository: PostRepository = Depends(get_post_repository),
-        sanction_repository: UserSanctionRepository = Depends(get_user_sanction_repository)
+        sanction_repository: UserSanctionRepository = Depends(get_user_sanction_repository),
+        notification_service: NotificationService = Depends(get_notification_service),
     ):
-    return CommentService(comment_repository, post_repository, sanction_repository)
+    return CommentService(comment_repository, post_repository, sanction_repository, notification_service)
 
 
 # ===== 공통 함수 =====
