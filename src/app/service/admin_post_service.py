@@ -77,7 +77,7 @@ class AdminPostService:
                 detail="게시글이 없거나 이미 삭제되었습니다."
             )
 
-        await self.post_repo.delete_post(post_id)
+        await self.post_repo.delete_post(post_id, admin_id)
         resolved_count = await self.report_repo.resolve_pending_reports_by_post(post_id, admin_id)
         await self.report_repo.db.commit()
         return resolved_count

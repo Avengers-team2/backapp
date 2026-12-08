@@ -5,6 +5,7 @@ from app.schema.post_comment_schema import CommentCreateDTO, CommentUpdateDTO
 from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
 from app.service.user_sanction_service import ensure_can_write
 from app.service.notification_service import NotificationService, get_notification_service, KIND_COMMENT, KIND_REPLY
+from app.util.profanity_util import mask_profanity
 
 
 class CommentService:
@@ -87,7 +88,7 @@ def get_comment_service(
 
 # ===== 공통 함수 =====
 
-# 댓글 내용 앞뒤 공백을 제거하고, 비어 있으면 400
+# 댓글 내용 앞뒤 공백을 제거하고(비어 있으면 400), 욕설을 가린다
 def _clean_comment_content(raw: str) -> str:
     content = raw.strip()
     if not content:
@@ -95,7 +96,7 @@ def _clean_comment_content(raw: str) -> str:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="댓글 내용을 입력하세요."
         )
-    return content
+    return mask_profanity(content)  # 욕설은 * 로 가려서 저장
 
 
 # 댓글이 없거나 삭제된 경우의 404 에러 생성

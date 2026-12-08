@@ -27,6 +27,7 @@ class Post(Base):
     )
     post_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     post_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    post_deleted_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("admins.admin_id"), nullable=True)  # 삭제한 관리자 (작성자가 직접 지우면 NULL)
     post_view_count: Mapped[int | None] = mapped_column(Integer, default=0)
     post_like_count: Mapped[int | None] = mapped_column(Integer, default=0)
 
