@@ -139,6 +139,7 @@ class ReportResultDTO(BaseModel):
     pdf_file_name: str              # 검토 보고서 PDF 이름
     pdf_size: int | None = None     # 검토 보고서 PDF 용량(바이트)
     original_url: str | None = None # 원본 미리보기 주소 (PDF만, 1시간 유효)
+    pdf_preview_url: str | None = None  # 검토 보고서 PDF 미리보기 주소 (inline, 1시간 유효)
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 

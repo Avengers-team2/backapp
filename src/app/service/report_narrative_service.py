@@ -4,8 +4,9 @@ from pathlib import Path
 
 from app.infrastructure.llm import get_llm
 from app.schema.report_ai_schema import FinanceCheck, ReportAiLlmOutput
-from app.schema.report_narrative_schema import ReportNarrative
+from app.schema.report_narrative_schema import FinalOpinionPolish, ReportNarrative
 from app.util.report_finance_util import score_to_grade
+from app.util.report_final_opinion_util import build_opinion_draft, build_opinion_materials
 from app.util.report_model_feedback_util import check_elements
 from app.util.report_score_util import item_score
 from app.util.report_specificity_util import is_specific
@@ -123,8 +124,8 @@ def _items(values: list[str]) -> list[str]:
 
 
 # ③ 합치기: Gemini 문장 중 비어 있지 않은 것만 규칙 결과(llm_output)에 덮어쓴다
-# - 바꾸는 것: 사업 아이템, 창업 유형, 총평, 핵심 강점, 최종 의견, 항목별 의견·잘된 점·보완할 점
-# - 바꾸지 않는 것: 점수, 원문 근거(인용·쪽 번호), 개선 제안, 재무 수치·검산
+# - 바꾸는 것: 사업 아이템, 창업 유형, 총평, 핵심 강점, 최종 의견, 항목별 잘된 점·보완할 점
+# - 바꾸지 않는 것: 점수, 원문 근거(인용·쪽 번호), 항목별 평가 의견(규칙 문장), 개선 제안, 재무 수치·검산
 def apply_narrative(llm_output: ReportAiLlmOutput, narrative: ReportNarrative | None) -> bool:
     if narrative is None:
         return False   # Gemini 실패 → 규칙 문장 그대로
@@ -148,8 +149,8 @@ def apply_narrative(llm_output: ReportAiLlmOutput, narrative: ReportNarrative | 
         n = written.get(item.item_key)
         if n is None:
             continue   # Gemini가 빠뜨린 항목은 규칙 문장 그대로
-        if _text(n.judgment):
-            item.evidence.judgment = _text(n.judgment)
+        # 평가 의견(evidence.judgment)은 규칙 문장(build_item_summary)을 그대로 둔다.
+        # 갖춘 요소/빠진 요소를 정확히 짚은 문장이라 Gemini 가 다시 쓰면 뜻이 달라지거나 매번 문장이 바뀔 수 있다.
         if _items(n.strengths):
             item.strengths = _items(n.strengths)
         if _items(n.gaps):
@@ -157,3 +158,59 @@ def apply_narrative(llm_output: ReportAiLlmOutput, narrative: ReportNarrative | 
             item.gaps = _items(n.gaps) + kept
 
     return True
+
+
+# ─────────────────────────────────────────
+# 최종 의견 (REVIEW_MODE=model)
+# 상권 비교·재무 내용 기준은 report_job_service.run_report_review 3단계에서 계산되므로 그 뒤에 부른다.
+# ① 2~5번 결과로 규칙 초안을 만들고 ② Gemini 로 다듬는다. 실패하거나 재료에 없는 숫자가 나오면 규칙 초안을 쓴다.
+# ─────────────────────────────────────────
+FINAL_OPINION_PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm_prompt" / "startfit_final_opinion_prompt.md"
+FINAL_OPINION_MIN_LEN = 200    # 이보다 짧거나 길면 다듬은 결과를 쓰지 않는다
+FINAL_OPINION_MAX_LEN = 900
+EXCERPT_LEN = 800              # [기획서 원문 앞부분]으로 넘길 글자 수
+NUMBER_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _numbers(text: str) -> set[str]:
+    return {m.rstrip(",").replace(",", "") for m in NUMBER_TOKEN.findall(text or "")}
+
+
+def final_opinion_is_valid(polished: str, allowed_text: str) -> bool:
+    """다듬은 최종 의견을 써도 되는지: 문단이 나뉘어 있고, 길이가 알맞고, 재료에 없는 숫자가 없어야 한다."""
+    if not polished or "\n\n" not in polished:
+        return False
+    if not FINAL_OPINION_MIN_LEN <= len(polished) <= FINAL_OPINION_MAX_LEN:
+        return False
+    return _numbers(polished) <= _numbers(allowed_text)
+
+
+async def polish_final_opinion(draft: str, materials: str, plan_text: str) -> str | None:
+    if os.getenv("REVIEW_NARRATIVE", "llm") == "rule":
+        return None
+    try:
+        head = _cut(re.sub(r"\[p\.\d+\]\s*", "", plan_text or ""), EXCERPT_LEN)
+        context = f"{materials}\n\n<plan_excerpt>\n{head}\n</plan_excerpt>\n\n<draft>\n{draft}\n</draft>"
+        structured_llm = get_llm().with_structured_output(FinalOpinionPolish)
+        out = await structured_llm.ainvoke([("system", FINAL_OPINION_PROMPT_PATH.read_text(encoding="utf-8")),
+                                            ("human", context)])
+        polished = _text(getattr(out, "final_opinion", "")) if out else None
+        polished = re.sub(r"\n{3,}", "\n\n", polished.replace("\r\n", "\n")) if polished else None
+        if polished and final_opinion_is_valid(polished, context):
+            return polished
+        print("[최종 의견] Gemini 결과가 형식·숫자 기준에 맞지 않아 규칙 초안을 씀")
+        return None
+    except Exception as e:
+        print(f"[최종 의견] Gemini 실패, 규칙 초안을 그대로 씀: {type(e).__name__}: {e}")
+        return None
+
+
+async def write_final_opinion(result, plan_text: str, area_comparison, finance_fit) -> str | None:
+    """2~5번을 모두 종합한 최종 의견. 어떤 이유로든 실패하면 None (호출한 쪽이 기존 문장을 그대로 둔다)."""
+    try:
+        draft = build_opinion_draft(result, plan_text, area_comparison, finance_fit)
+        materials = build_opinion_materials(result, plan_text, area_comparison, finance_fit)
+    except Exception as e:
+        print(f"[최종 의견] 규칙 초안 생성 실패: {type(e).__name__}: {e}")
+        return None
+    return await polish_final_opinion(draft, materials, plan_text) or draft

@@ -133,6 +133,22 @@ class ReportExportService:
             except Exception:
                 pass
 
+        # 검토 보고서 PDF 미리보기 주소: 결과 화면에서 내려받는 PDF와 똑같이 보여 주기용 (inline, 못 만들면 null)
+        pdf_preview_url = None
+        try:
+            pdf_preview_url = await self.s3_service.s3_client.generate_presigned_url(
+                "get_object",
+                Params={
+                    "Bucket": AWS_S3_BUCKET,
+                    "Key": export.export_file_path,
+                    "ResponseContentType": "application/pdf",
+                    "ResponseContentDisposition": "inline",
+                },
+                ExpiresIn=DOWNLOAD_URL_EXPIRES_IN,
+            )
+        except Exception:
+            pass
+
         # 연결한 상권 분석 (없거나 못 읽으면 null, 결과 화면은 그대로 보여 준다)
         linked_analysis = await self._get_linked_analysis(job)
 
@@ -171,6 +187,7 @@ class ReportExportService:
             pdf_file_name=os.path.basename(export.export_file_path),
             pdf_size=pdf_size,
             original_url=original_url,
+            pdf_preview_url=pdf_preview_url,
             linked_analysis=linked_analysis,
             area_comparison=area_comparison,
         )

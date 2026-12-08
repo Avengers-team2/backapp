@@ -22,7 +22,8 @@ from app.repository.report_job_repository import ReportJobRepository, get_report
 from app.schema.common_schema import PageResponseDTO
 from app.schema.report_compare_schema import AreaCompareRow, AreaComparison, AreaCompareHighlight, AreaCompareInsight
 from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
-from app.service.report_ai_service import analyze_report, looks_like_business_plan
+from app.service.report_ai_service import MODEL_VERSION, analyze_report, looks_like_business_plan
+from app.service.report_narrative_service import write_final_opinion
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.util.report_area_compare_util import build_detail_comparison
 from app.util.report_analysis_util import analysis_summary, industry_name
@@ -280,6 +281,17 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             except Exception:
                 traceback.print_exc()
             result_json["finance_fit"] = finance_fit
+            # 모델 모드: 2~5번(항목·재무·상권·개선 제안)을 모두 종합한 최종 의견으로 다시 쓴다.
+            #  상권 비교·재무 내용 기준은 여기서 계산되므로 그 뒤에 만든다. PDF·DB·화면이 같은 문장을 쓰도록 result_json 도 맞춘다.
+            #  실패해도 검토는 계속한다 (이전 문장 그대로).
+            if result.prompt_version == MODEL_VERSION:
+                try:
+                    opinion = await write_final_opinion(result, text, area_comparison, finance_fit)
+                    if opinion:
+                        result.llm.final_opinion = opinion
+                        result_json["llm"]["final_opinion"] = opinion
+                except Exception:
+                    traceback.print_exc()
             # 한계 안내용 상권 자료 기준 분기 (상권을 연결하지 않았으면 None)
             data_quarter = await area_data_quarter(db, job) if area_comparison else None
             export_key = await save_report_pdf(
