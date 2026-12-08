@@ -147,6 +147,18 @@ def build_key_strengths(items, item_names: dict, specific_counts: dict) -> list[
     return [f"{item_names[i.item_key]}: 구체적 문단 {specific_counts[i.item_key]}개로 내용이 뒷받침됩니다" for i in top]
 
 
+def short_problem(problem: str, limit: int = 24) -> str:
+    """개요에 인용하는 문제 문구를 짧게: 괄호 속 원문·"[상권]" 태그·끝의 "오류"를 떼고, 길면 단어 경계에서 자른다.
+    예: "창업 비용 합계 수치 오류 (원문: 10,500만 원)" → "창업 비용 합계 수치" """
+    text = re.sub(r"^\[[^\]]+\]\s*", "", problem or "")
+    text = re.sub(r"\s*[(（].*$", "", text).strip()
+    text = re.sub(r"\s*오류$", "", text).strip()
+    if len(text) > limit:
+        cut = text.rfind(" ", 0, limit + 1)
+        text = text[:cut if cut > 8 else limit].rstrip(" ,·")
+    return text or problem
+
+
 def build_summary(head: str, items, item_names: dict, total_paragraphs: int, total_specific: int,
                   suggestions) -> str:
     # 1) 모드 안내  2) 구체적 문단 비율  3) 가장 잘된 항목  4) 가장 부족한 항목  5) 가장 시급한 보완점
@@ -160,7 +172,7 @@ def build_summary(head: str, items, item_names: dict, total_paragraphs: int, tot
     if best.score != worst.score:
         sentences.append(f"가장 충실한 항목은 {item_names[best.item_key]}, 가장 부족한 항목은 {item_names[worst.item_key]}입니다.")
     if suggestions:
-        sentences.append(f"가장 먼저 보완할 점은 “{suggestions[0].problem}”입니다.")
+        sentences.append(f"가장 먼저 보완할 점은 “{short_problem(suggestions[0].problem)}”입니다.")
     return " ".join(sentences)
 
 

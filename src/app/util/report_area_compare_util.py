@@ -40,6 +40,15 @@ def _fit_verdict(key: str, ratio: float) -> str:
     if worst <= FIT_LIMIT:
         return "MATCH"
     return "DIFF" if worst <= BIG_LIMIT else "BIG_DIFF"
+def format_quarter(value) -> str | None:
+    """"20261"·"2026Q1"·"2026-1" 같은 분기 표기를 "2026년 1분기"로. 읽을 수 없으면 원문 그대로, 비었으면 None."""
+    text = str(value).strip() if value not in (None, "") else ""
+    if not text:
+        return None
+    m = re.fullmatch(r"(\d{4})\s*[-_./ ]?\s*[Qq]?\s*([1-4])\s*(?:분기|Q|q)?", text)
+    return f"{m.group(1)}년 {m.group(2)}분기" if m else text
+
+
 WEEKDAYS = "월화수목금토일"
 CUSTOMER_WORDS = ("타깃", "타겟", "고객", "손님", "연령", "세대")   # 고객 이야기가 있는 줄을 찾는 말
 
@@ -49,13 +58,18 @@ def _clip(line: str | None) -> str | None:
         return None
     if len(line) <= 60:
         return line
-    for m in re.finditer(r"[.!?](?!\d)", line[:80]):   # 80자 안의 문장 끝(. ! ? 다.)이면 거기까지
+    for m in re.finditer(r"[.!?](?!\d)", line[:80]):   # 80자 안의 문장 끝(. ! ?)이면 거기까지
         if m.end() >= 10:
             return line[:m.end()]
+    # 표 칸을 이어 붙인 글은 마침표가 없다 → 닫는 괄호·쉼표처럼 말이 끝나는 자리에서 자른다 (낱말 중간에서 자르지 않음)
+    for pattern in (r"\)(?=\s)", r"[,，](?=\s)"):
+        ends = [m.end() for m in re.finditer(pattern, line[:75]) if m.end() >= 15]
+        if ends:
+            return line[:ends[-1]].rstrip(" ,，") + " …"
     cut = line.rfind(" ", 0, 61)   # 없으면 60자 근처 띄어쓰기에서 (원문 단어는 그대로)
     if cut <= 0:
         cut = line.find(" ", 60)
-    return (line[:cut].rstrip() + "…") if cut > 0 else line
+    return (line[:cut].rstrip() + " …") if cut > 0 else line
 
 def _lines(text: str, words: tuple[str, ...]) -> list[str]:
     return [ln for ln in text.splitlines() if any(w in ln for w in words)]
@@ -220,18 +234,37 @@ def _plan_monthly_sales(text: str) -> tuple[int, str] | None:
     return None
 
 def _sales_row(text: str, analysis, detail: dict | None = None) -> dict | None:
-    man = _won_to_man(getattr(analysis, "analysis_predicted_sales", None))
-    quarter = getattr(analysis, "analysis_predict_quarter", None)
-    note = f"{quarter} 예측 월매출" if quarter else "예측 월매출"
+    """동일 업종 평균 월매출.
+    상권 쪽 값(analysis_predicted_sales)은 '이 상권·업종 전체 점포의 다음 3개월 예측 합계'다 (분석 엔진 area_sum, 분기 합계).
+    그대로 기획서의 월 예상 매출(점포 1곳)과 비교하면 수십 배 차이가 나도 '적합'이 되므로
+    '3개월 합계 ÷ 3개월 ÷ 점포 수'로 점포당 월평균을 만들어 비교한다. 점포 수를 모르면 판정하지 않고 참고용(확인 불가)으로 둔다."""
+    total_man = _won_to_man(getattr(analysis, "analysis_predicted_sales", None))
+    quarter = format_quarter(getattr(analysis, "analysis_predict_quarter", None))
     try:
         stores = int(float((detail or {}).get("store_count")))
     except (TypeError, ValueError):
         stores = None
-    if stores is not None and 0 < stores < SMALL_SAMPLE:
-        note += f" · 점포 {stores}곳 기준이어서 참고용"   # 표본 부족 (판정은 그대로 둔다)
     found = _plan_monthly_sales(text)
-    return _number_row("avgMonthlySales", "동일 업종 평균 월매출", man, found[0] if found else None, "만 원", note,
-                       quote=found[1] if found else None)
+    plan_n, quote = (found[0], found[1]) if found else (None, None)
+    when = f"{quarter} 예측" if quarter else "예측"
+    if total_man is None:
+        return None
+    if not stores or stores <= 0:
+        # 점포 수를 몰라 점포당 값을 만들 수 없다 → 구역 합계만 알려 주고 판정은 하지 않는다 (참고용)
+        return dict(key="avgMonthlySales", label="동일 업종 평균 월매출", analysis_value="점포 1곳 기준 값 없음",
+                    analysis_note=f"{when} · 구역 전체 3개월 합계 {total_man:,}만 원이라 점포 1곳과 바로 비교할 수 없어 참고용",
+                    plan_value=f"{plan_n:,}만 원" if plan_n is not None else None, plan_quote=_clip(quote),
+                    verdict="NO_DATA" if plan_n is not None else "MISSING_IN_PLAN")
+    per_store = round(total_man / 3 / stores)
+    note = f"{when} · 점포당 월평균(구역 3개월 합계 {total_man:,}만 원 ÷ 3개월 ÷ 점포 {stores}곳) · 참고용"
+    if stores < SMALL_SAMPLE:
+        note += f" · 점포 {stores}곳 기준이어서 표본 부족"
+    row = _number_row("avgMonthlySales", "동일 업종 평균 월매출", per_store, plan_n, "만 원", note, quote=quote)
+    # 예측 합계는 사용자가 고른 조건(요일·시간·성별·연령) 기준이라 점포 수와 범위가 완전히 같다고 단정할 수 없다.
+    # 그래서 크게 차이가 나도 '검토 필요(진한 색)'까지는 올리지 않고 '검토 필요'로 두며, 참고용임을 note 에 적는다.
+    if row and row.get("verdict") == "BIG_DIFF":
+        row["verdict"] = "DIFF"
+    return row
 
 
 # ── 동종 점포 수 ──
@@ -263,7 +296,7 @@ def _open_close_row(text: str, detail: dict) -> dict | None:
     risk_lines = _lines(text, ("폐업", "리스크", "위험"))
     return dict(key="openCloseRate", label="개업 · 폐업률",
                 analysis_value=f"개업 {int(last['open'])}곳 · 폐업 {int(last['close'])}곳",
-                analysis_note=f"{last.get('quarter', '최근 분기')} 기준",
+                analysis_note=f"{format_quarter(last.get('quarter')) or '최근 분기'} 기준",
                 plan_value="리스크 대응 언급" if risk_lines else None,
                 plan_note=risk_lines[0].strip()[:60] if risk_lines else None,
                 plan_quote=_clip(risk_lines[0]) if risk_lines else None,
@@ -343,18 +376,19 @@ def _plan_only_row(key: str, text: str) -> dict:
                 plan_value=value, plan_quote=_clip(quote), verdict="NO_DATA" if value else "MISSING_IN_PLAN")
 
 def _fix_text(r: dict, missing: list[str], asks: list[str]) -> str:
-    quote = r.get("plan_quote") or r.get("plan_value") or ""
-    first = f'기획서는 "{quote}"{quote_josa(quote)} 적었습니다.' if quote else "기획서에 해당 값이 있습니다."
+    # 기획서 원문 인용은 표의 '원문:' 줄에 이미 있으므로 여기서는 되풀이하지 않는다
     if r.get("verdict") == "NO_DATA":
-        first += f" 상권 데이터의 {_josa(r['label'], '은', '는')} 보유한 데이터로 확인할 수 없습니다."
+        first = f"상권 데이터의 {_josa(r['label'], '은', '는')} 보유한 데이터로 확인할 수 없습니다."
     elif r.get("analysis_number") is not None:
-        first += f" 상권 데이터의 값은 {r['analysis_value']}입니다."
+        first = f"상권 데이터의 값은 {r['analysis_value']}입니다."
+    else:
+        first = ""
     names = ", ".join(missing[:-1] + [_josa(missing[-1], "이", "가")]) if len(missing) > 1 else _josa(missing[0], "이", "가")
     second = f"{names} 없어 {_josa(BASIS_PURPOSE.get(r['key'], '판단 근거'), '을', '를')} 확인하지 못했습니다."
     soft = r.get("verdict") == "MATCH"   # 숫자는 맞고 근거만 빠진 경우는 '보완하면 좋은 점' 톤
     tail = "어 두면 더 좋아요." if soft else "어 주세요."
     third = ("고, ".join(a + " 적" for a in asks) + tail) if len(asks) <= 2 else ("빠진 항목을 기획서에 적어 두면 더 좋아요." if soft else "빠진 항목을 기획서에 적어 주세요.")
-    return " ".join((first, second, third))
+    return " ".join(p for p in (first, second, third) if p)
 
 def _apply_basis(r: dict, text: str) -> dict:
     rules = BASIS_RULES.get(r["key"])
@@ -421,3 +455,48 @@ def build_detail_comparison(
         except Exception:
             continue   # 한 항목이 실패해도 나머지는 계속 (전체 검토는 영향 없음)
     return rows, [], None
+
+
+
+# ── 개선 제안에 합칠 상권 보완점 (상권을 연결했을 때만 쓴다) ──
+# 상권 비교 행 중 차이가 있는 행을 먼저, 그다음 근거가 빠진 행을 아래 순서로 최대 limit 개 '보통' 우선순위 제안으로 만든다.
+AREA_SUGGESTION_ORDER = ["sameStoreCount", "mainAge", "openCloseRate", "topWeekday", "avgMonthlySales"]
+AREA_TAG = "[상권] "
+_ASK_BY_NAME = {name: ask for rules in BASIS_RULES.values() for name, _, ask in rules}
+
+
+def build_area_suggestions(rows: list[dict], limit: int = 3) -> list[dict]:
+    """상권 비교 행(areaComparison.rows, camelCase dict) → [{priority, problem, action}] (우선순위는 모두 '보통')."""
+    order = {key: i for i, key in enumerate(AREA_SUGGESTION_ORDER)}
+    differ, missing_rows = [], []
+    for r in rows or []:
+        verdict, key = r.get("verdict"), r.get("key")
+        is_diff = verdict in ("DIFF", "BIG_DIFF") or (r.get("group") == "required" and r.get("result") == "DIFF")
+        missing = r.get("basisMissing") or []
+        if is_diff and r.get("analysisValue") and r.get("planValue"):
+            differ.append(r)
+        elif missing:
+            missing_rows.append(r)
+    differ.sort(key=lambda r: order.get(r.get("key"), 99))
+    missing_rows.sort(key=lambda r: order.get(r.get("key"), 99))
+
+    out = []
+    for r in differ + missing_rows:
+        label, a, p = r.get("label") or "", r.get("analysisValue") or "", r.get("planValue") or ""
+        missing = r.get("basisMissing") or []
+        if r in differ:
+            if r.get("key") == "avgMonthlySales":
+                problem = f"{AREA_TAG}예상 매출이 상권 점포당 평균보다 높음 (기획서 {p} / 상권 {a})"
+                action = "좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, 상권 평균보다 높게 잡은 이유를 한 줄로 적어 두세요."
+            else:
+                problem = f"{AREA_TAG}{_josa(label, '이', '가')} 상권 분석과 다름 (기획서 {p} / 상권 {a})"
+                action = "차이가 나는 이유를 한 줄로 적거나, 기획서 내용을 상권 분석 값에 맞춰 보세요."
+        else:
+            names = " · ".join(missing[:2])
+            problem = f"{AREA_TAG}{_josa(names, '이', '가')} 없음 ({label})"
+            asks = [_ASK_BY_NAME[n] for n in missing if n in _ASK_BY_NAME]
+            action = ("고, ".join(a + " 적" for a in asks) + "어 두세요.") if 0 < len(asks) <= 2 else "빠진 항목을 기획서에 적어 두세요."
+        out.append(dict(priority="보통", problem=problem, action=action))
+        if len(out) >= limit:
+            break
+    return out

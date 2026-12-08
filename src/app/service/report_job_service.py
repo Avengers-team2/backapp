@@ -22,10 +22,12 @@ from app.repository.report_job_repository import ReportJobRepository, get_report
 from app.schema.common_schema import PageResponseDTO
 from app.schema.report_compare_schema import AreaCompareRow, AreaComparison, AreaCompareHighlight, AreaCompareInsight
 from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
-from app.service.report_ai_service import MODEL_VERSION, analyze_report, looks_like_business_plan
+from app.service.report_ai_service import MODEL_VERSION, PRIORITY_ORDER, analyze_report, looks_like_business_plan
 from app.service.report_narrative_service import write_final_opinion
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
-from app.util.report_area_compare_util import build_detail_comparison
+from app.schema.report_ai_schema import Suggestion
+from app.util.report_area_compare_util import build_area_suggestions, build_detail_comparison, format_quarter
+from app.util.report_final_opinion_util import add_area_scope_to_opinion
 from app.util.report_analysis_util import analysis_summary, industry_name
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
@@ -281,6 +283,15 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             except Exception:
                 traceback.print_exc()
             result_json["finance_fit"] = finance_fit
+            # 상권을 연결했으면 상권 비교의 보완점(우선순위 높은 2~3개)을 개선 제안에 '보통'으로 더한다 ([상권] 태그). 연결 안 했으면 그대로.
+            if area_comparison:
+                try:
+                    extra = [Suggestion(**s) for s in build_area_suggestions(area_comparison.get("rows") or [])]
+                    if extra:
+                        result.llm.suggestions = sorted(result.llm.suggestions + extra, key=lambda s: PRIORITY_ORDER[s.priority])
+                        result_json["llm"]["suggestions"] = [s.model_dump(mode="json") for s in result.llm.suggestions]
+                except Exception:
+                    traceback.print_exc()
             # 모델 모드: 2~5번(항목·재무·상권·개선 제안)을 모두 종합한 최종 의견으로 다시 쓴다.
             #  상권 비교·재무 내용 기준은 여기서 계산되므로 그 뒤에 만든다. PDF·DB·화면이 같은 문장을 쓰도록 result_json 도 맞춘다.
             #  실패해도 검토는 계속한다 (이전 문장 그대로).
@@ -292,12 +303,17 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
                         result_json["llm"]["final_opinion"] = opinion
                 except Exception:
                     traceback.print_exc()
+            # 상권 연결 여부가 최종 의견에서도 드러나게 한 문장을 더한다 (연결 O: 맨 끝에 반영 문장 / 연결 X: 마지막 문단 앞에 미포함 안내)
+            if result.llm.final_opinion:
+                opinion = add_area_scope_to_opinion(result.llm.final_opinion, bool(area_comparison))
+                result.llm.final_opinion = opinion
+                result_json["llm"]["final_opinion"] = opinion
             # 한계 안내용 상권 자료 기준 분기 (상권을 연결하지 않았으면 None)
-            data_quarter = await area_data_quarter(db, job) if area_comparison else None
+            data_quarter, predict_quarter = await area_quarters(db, job) if area_comparison else (None, None)
             export_key = await save_report_pdf(
                 s3_service, result, job.report_job_file_name,
                 finance_fit=finance_fit, area_comparison=area_comparison,
-                data_source=AREA_DATA_SOURCE, data_quarter=data_quarter,
+                data_source=AREA_DATA_SOURCE, data_quarter=data_quarter, predict_quarter=predict_quarter,
             )
             await export_repo.create_export(report_job_id, export_key, result_json)
 
@@ -372,30 +388,34 @@ AREA_DATA_SOURCE: str | None = None
 
 
 # 연결한 상권 분석의 자료 기준 분기 (analysis_data_quarter, 예: "20253" → "2025년 3분기"). 없거나 못 읽으면 None
-async def area_data_quarter(db, job: ReportJob) -> str | None:
+async def area_quarters(db, job: ReportJob) -> tuple[str | None, str | None]:
+    """(자료 기준 분기, 예측 분기). 예: ("2025년 4분기", "2026년 1분기"). 없거나 못 읽으면 None"""
     if job.report_job_analysis_id is None:
-        return None
+        return None, None
     try:
         found = await ReportAnalysisRepository(db).get_owned(job.report_job_analysis_id, job.user_id)
-        quarter = getattr(found[0], "analysis_data_quarter", None) if found else None
-        quarter = str(quarter).strip() if quarter else None
-        if quarter and re.fullmatch(r"\d{4}[1-4]", quarter):
-            return f"{quarter[:4]}년 {quarter[4]}분기"
-        return quarter or None
+        analysis = found[0] if found else None
+        return (format_quarter(getattr(analysis, "analysis_data_quarter", None)),
+                format_quarter(getattr(analysis, "analysis_predict_quarter", None)))
     except Exception:
         traceback.print_exc()
-        return None
+        return None, None
+
+
+async def area_data_quarter(db, job: ReportJob) -> str | None:
+    return (await area_quarters(db, job))[0]
 
 
 # 검토 결과로 보고서 PDF를 만들어 S3에 올리고, 저장된 S3 경로(key)를 돌려준다.
 #  finance_fit · area_comparison · data_source · data_quarter 는 보고서 PDF 의 재무 적합성·상권 비교·한계 안내용 (없으면 None)
 async def save_report_pdf(s3_service: S3Service, result, source_file_name: str,
                           finance_fit=None, area_comparison=None,
-                          data_source: str | None = None, data_quarter: str | None = None) -> str:
+                          data_source: str | None = None, data_quarter: str | None = None,
+                          predict_quarter: str | None = None) -> str:
     pdf_bytes = await asyncio.to_thread(
         build_report_pdf, result, source_file_name,
         finance_fit=finance_fit, area_comparison=area_comparison,
-        data_source=data_source, data_quarter=data_quarter,
+        data_source=data_source, data_quarter=data_quarter, predict_quarter=predict_quarter,
     )
 
     stem = os.path.splitext(source_file_name)[0]
