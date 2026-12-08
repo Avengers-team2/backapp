@@ -36,7 +36,8 @@ class User(Base):
     user_provider_id: Mapped[str | None] = mapped_column(Text, unique=True)
 
     user_status: Mapped[str] = mapped_column(String(20), nullable=False)
-    user_business_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    # 사업자 상태는 더 이상 받지 않는다. 기존 DB 컬럼(NOT NULL)과 맞추려고 항상 기본값을 넣는다.
+    user_business_status: Mapped[str] = mapped_column(String(30), nullable=False, default="PREPARING")
 
     user_interest_region: Mapped[str | None] = mapped_column(String(100))
     user_interest_industry: Mapped[str | None] = mapped_column(String(100))

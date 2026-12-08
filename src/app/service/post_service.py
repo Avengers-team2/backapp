@@ -12,17 +12,20 @@ from app.schema.post_bookmark_schema import PostBookmarkStatusResponseDTO
 from app.service.post_image_service import PostImageService, get_post_image_service
 from app.repository.user_sanction_repository import UserSanctionRepository, get_user_sanction_repository
 from app.service.user_sanction_service import ensure_can_write
+from app.service.notification_service import NotificationService, get_notification_service, KIND_LIKE
 from app.util.profanity_util import mask_profanity
 
 
 class PostService:
     def __init__(self, post_repo: PostRepository, like_repo: PostLikeRepository, bookmark_repo: PostBookmarkRepository,
-                 image_service: PostImageService, sanction_repo: UserSanctionRepository):
+                 image_service: PostImageService, sanction_repo: UserSanctionRepository,
+                 notification_service: NotificationService | None = None):
         self.post_repo = post_repo
         self.like_repo = like_repo
         self.bookmark_repo = bookmark_repo
         self.image_service = image_service
         self.sanction_repo = sanction_repo
+        self.notification_service = notification_service
 
     async def create_post(self, user_id: int, post: PostCreateDTO) -> int:
         await ensure_can_write(self.sanction_repo, user_id)  # 경고 누적 정지 중이면 403
@@ -142,6 +145,10 @@ class PostService:
         if deleted is False:
             raise _post_not_found_error()
 
+        # 글이 지워지면 그 글을 가리키는 알림도 함께 지운다
+        if self.notification_service is not None:
+            await self.notification_service.delete_for_post(post_id)
+
         return True
 
     async def get_my_posts(
@@ -180,6 +187,12 @@ class PostService:
         except Exception:
             await self.post_repo.db.rollback()
             raise
+
+        # 알림: 좋아요를 눌렀을 때만 글쓴이에게 (취소는 알림 없음)
+        if is_liked and self.notification_service is not None:
+            post = await self.post_repo.get_by_id(post_id)
+            if post is not None:
+                await self.notification_service.notify(post.user_id, user_id, KIND_LIKE, post_id, post.post_title)
         return PostLikeStatusResponseDTO(is_liked=is_liked, post_like_count=like_count)
 
 
@@ -227,9 +240,11 @@ def get_post_service(
         like_repository: PostLikeRepository = Depends(get_post_like_repository),
         bookmark_repository: PostBookmarkRepository = Depends(get_post_bookmark_repository),
         image_service: PostImageService = Depends(get_post_image_service),
+        notification_service: NotificationService = Depends(get_notification_service),
         sanction_repository: UserSanctionRepository = Depends(get_user_sanction_repository)
     ):
-    return PostService(post_repository, like_repository, bookmark_repository, image_service, sanction_repository)
+    return PostService(post_repository, like_repository, bookmark_repository, image_service, sanction_repository,
+                       notification_service)
 
 
 # ===== 공통 함수 =====
