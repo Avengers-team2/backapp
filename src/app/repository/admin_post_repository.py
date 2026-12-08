@@ -73,12 +73,12 @@ class AdminPostRepository:
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
-    # 3. 글 삭제 (소프트 삭제, commit은 서비스에서)
-    async def delete_post(self, post_id: int) -> None:
+    # 3. 글 삭제 (소프트 삭제, 삭제한 관리자 기록, commit은 서비스에서)
+    async def delete_post(self, post_id: int, admin_id: int) -> None:
         query = (
             update(Post)
                 .where(Post.post_id == post_id, Post.post_deleted_at.is_(None))
-                .values(post_deleted_at=func.now())
+                .values(post_deleted_at=func.now(), post_deleted_by=admin_id)
         )
         await self.db.execute(query)
 
