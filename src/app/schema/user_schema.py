@@ -20,7 +20,7 @@ class UserVO(BaseModel):
     user_provider: UserProvider
     user_provider_id: str | None = None
     user_status: str
-    user_business_status: str
+    user_business_status: str | None = None  # 더 이상 받지 않음 (기존 데이터 호환용)
     user_interest_region: str | None = None
     user_interest_industry: str | None = None
     user_profile: str | None = "/users/default.jpg"
@@ -57,7 +57,6 @@ class UserCreateDTO(BaseModel):
     user_provider: UserProvider = UserProvider.LOCAL
     user_provider_id: str | None = None
     user_status: str = "ACTIVE"  # 서버 기본값
-    user_business_status: str
     user_interest_region: str | None = None
     user_interest_industry: str | None = None
     user_agree_terms: bool = False
@@ -118,7 +117,7 @@ class UserResponseDTO(BaseModel):
     user_updated_at: datetime | None = None
     user_provider: UserProvider
     user_status: str
-    user_business_status: str
+    user_business_status: str | None = None  # 마이페이지 호환용 (값은 항상 기본값)
     user_interest_region: str | None = None
     user_interest_industry: str | None = None
     user_agree_marketing: bool = False

@@ -36,6 +36,7 @@ from app.api import (
     admin_post_api,
     admin_payment_api,
     admin_sanction_api,
+    notification_api
     admin_log_api
 )
 
@@ -143,4 +144,5 @@ app.include_router(post_report_api.router, prefix="/post", tags=["posts"])
 app.include_router(admin_post_api.router, prefix="/admin/posts", tags=["admin"])
 app.include_router(admin_payment_api.router, prefix="/admin/payments", tags=["admin"])
 app.include_router(admin_sanction_api.router, prefix="/admin/sanctions", tags=["admin"])
+app.include_router(notification_api.router, prefix="/notifications", tags=["notifications"])
 app.include_router(admin_log_api.router, prefix="/admin/logs", tags=["admin"])
