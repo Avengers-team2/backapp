@@ -291,8 +291,8 @@ BASIS_RULES: dict[str, list[tuple[str, object, str]]] = {
         ("좌석 수·회전율", _has(r"좌석|석\b|회전|가동률"), "좌석 수 × 회전율 × 가동률로 방문객을 계산해"),
         ("점심·저녁 객단가 구분", _lunch_dinner_split, "점심과 저녁 객단가를 나눠"),
         ("부가세 기준", _has(r"부가세|부가가치세|VAT|공급가액"), "매출이 부가세 포함인지 제외인지"),
-        ("평일·토요일 방문객 구분", lambda t: bool(re.search(r"평일[^\n]*\d\s*명", t) and re.search(r"토요일[^\n]*명", t)),
-         "평일과 토요일 방문객을 나눠"),
+        ("평일·토요일 예상 방문객 구분", lambda t: bool(re.search(r"평일[^\n]*\d\s*명", t) and re.search(r"토요일[^\n]*명", t)),
+         "예상 방문객을 평일과 토요일로 나눠서 가정해"),
     ],
     "sameStoreCount": [
         ("점포 수 출처·조사일", _store_source, "점포 수의 출처와 조사 시점을"),
@@ -302,7 +302,7 @@ BASIS_RULES: dict[str, list[tuple[str, object, str]]] = {
     ],
     "topWeekday": [
         ("휴무일 기준", lambda t: _plan_closed_days(t) is not None, "휴무일과 그 기준을"),
-        ("토요일 방문객 구분", _has(r"토요일[^\n]*\d\s*명"), "토요일 방문객을 따로"),
+        ("토요일 예상 방문객", _has(r"토요일[^\n]*\d\s*명"), "토요일 예상 방문객을 따로 가정해"),
     ],
     "openCloseRate": [
         ("조치 시작 기준 수치", _has(r"\d+\s*개월\s*연속|만\s*원\s*미만|철수|축소 기준"), "철수나 축소를 시작하는 기준 수치를"),
