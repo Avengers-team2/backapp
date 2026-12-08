@@ -3,7 +3,6 @@ from .analysis_input import AnalysisInput
 from .analysis_model import Analysis
 from .area_context_model import AreaContextStat, RightsPremiumStat
 from .area_industry_stat_model import AreaIndustryStat
-from .default_model import Default
 from .inquiry_model import Inquiry
 from .notice_model import Notice
 from .notification_model import Notification
