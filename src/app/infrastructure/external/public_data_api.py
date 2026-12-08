@@ -14,6 +14,7 @@ from app.util.support_util import parse_date, parse_period, split_csv, strip_htm
 load_dotenv(Path(__file__).resolve().parents[4] / ".env")
 
 DATA_GO_KR_API_KEY = os.getenv("DATA_GO_KR_API_KEY", "")
+SUPPORT_EXTRA_API_KEY = os.getenv("SUPPORT_EXTRA_API_KEY") or DATA_GO_KR_API_KEY
 
 log = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -21,6 +22,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 KSTARTUP_URL = "https://apis.data.go.kr/B552735/kisedKstartupService01/getAnnouncementInformation01"
 MSS_URL = "https://apis.data.go.kr/1421000/mssBizService_v2/getbizList_v2"
 BIZINFO_URL = "https://apis.data.go.kr/1421000/bizinfo/pblancBsnsService"
+GOV24_URL = "https://api.odcloud.kr/api/gov24/v3/serviceList"
+FANFAN_URL = "https://apis.data.go.kr/B555280/sprtBizInfos1/getSprtBizInfos1"
 MSS_PAGE_SIZE = 100
 MSS_MAX_PAGES = 20
 
@@ -36,7 +39,7 @@ def _row(**fields: Any) -> Row:
         "summary": None, "organization": None, "category": None,
         "targets": [], "career": [], "regions": [],
         "start_date": None, "end_date": None, "period_text": None,
-        "detail_url": None, "apply_url": None,
+        "detail_url": None, "apply_url": None, "nationwide": False,
     }
     base.update(fields)
     base["title"] = base["title"] or "(제목 없음)"
@@ -82,6 +85,7 @@ def _normalize_kstartup(i: dict) -> Row:
         targets=split_csv(i.get("aply_trgt")),
         career=split_csv(i.get("biz_enyy")),
         regions=to_regions(i.get("supt_regin")),
+        nationwide=to_regions(i.get("supt_regin")) == ["전국"],
         start_date=parse_date(i.get("pbanc_rcpt_bgng_dt")),
         end_date=parse_date(i.get("pbanc_rcpt_end_dt")),
         detail_url=i.get("detl_pg_url"),
@@ -159,6 +163,85 @@ def _normalize_bizinfo(i: dict) -> Row:
     )
 
 
+async def fetch_gov24(client: httpx.AsyncClient) -> list[Row]:
+    items: list[dict] = []
+    page = 1
+    while True:
+        res = await client.get(GOV24_URL, params={
+            "serviceKey": SUPPORT_EXTRA_API_KEY,
+            "page": page, "perPage": 500, "returnType": "JSON",
+            "cond[사용자구분::LIKE]": "소상공인",
+        })
+        data = _json_or_raise(res, "gov24")
+        batch = data.get("data") or []
+        items.extend(batch)
+        if not batch or len(items) >= data.get("matchCount", data.get("totalCount", 0)):
+            break
+        page += 1
+    return [_normalize_gov24(i) for i in items]
+
+
+def _normalize_gov24(i: dict) -> Row:
+    period = i.get("신청기한")
+    start, end = parse_period(period)
+    organization = i.get("소관기관명")
+    return _row(
+        source="gov24",
+        source_id=str(i["서비스ID"]),
+        title=i.get("서비스명"),
+        summary=strip_html(i.get("서비스목적요약") or i.get("지원내용")),
+        organization=organization,
+        category=i.get("서비스분야"),
+        targets=split_csv(i.get("사용자구분")),
+        regions=to_regions(organization) or ["전국"],
+        nationwide=i.get("소관기관유형") == "중앙행정기관",
+        start_date=start,
+        end_date=end,
+        period_text=None if end else period,
+        detail_url=i.get("상세조회URL"),
+    )
+
+
+async def fetch_fanfan(client: httpx.AsyncClient) -> list[Row]:
+    this_year = date.today().year
+    rows: list[Row] = []
+    for year in (this_year, this_year + 1):
+        items: list[dict] = []
+        page = 1
+        while True:
+            res = await client.get(FANFAN_URL, params={
+                "serviceKey": SUPPORT_EXTRA_API_KEY,
+                "pageNo": page, "numOfRows": 100, "sprtBizYr": year,
+            })
+            data = _json_or_raise(res, "fanfan")
+            batch = data.get("item") or []
+            if isinstance(batch, dict):
+                batch = [batch]
+            items.extend(batch)
+            if not batch or len(items) >= int(data.get("totalCount", 0)):
+                break
+            page += 1
+        rows.extend(_normalize_fanfan(i) for i in items)
+    return rows
+
+
+def _normalize_fanfan(i: dict) -> Row:
+    return _row(
+        source="fanfan",
+        source_id=str(i["sprtBizCd"]),
+        title=i.get("sprtBizNm"),
+        summary=strip_html(i.get("sprtBizPurpose")),
+        organization=i.get("operInstNm"),
+        category=i.get("sprtBizTyNm"),
+        targets=split_csv(i.get("sprtBizTrgtNm")),
+        regions=to_regions(i.get("sprtBizCtpvNm")) or ["전국"],
+        nationwide="전국" in (i.get("sprtBizCtpvNm") or ""),
+        start_date=parse_date(i.get("rcritBgngYmd")),
+        end_date=parse_date(i.get("rcritEndYmd")),
+        detail_url=i.get("sprtBizUrl"),
+    )
+
+
 def _json_or_raise(res: httpx.Response, name: str) -> dict:
     res.encoding = "utf-8"
     if res.status_code != 200:
@@ -170,6 +253,8 @@ def _json_or_raise(res: httpx.Response, name: str) -> dict:
     header = (data.get("response") or {}).get("header")
     if header and header.get("resultCode") not in ("00", "03"):
         raise CollectError(f"[{name}] API 오류 {header}")
+    if "resultCode" in data and data["resultCode"] not in ("00", "03"):
+        raise CollectError(f"[{name}] API 오류 {data.get('resultCode')} {data.get('resultMsg')}")
     return data
 
 
@@ -189,6 +274,8 @@ COLLECTORS = {
     "kstartup": fetch_kstartup,
     "mss": fetch_mss,
     "bizinfo": fetch_bizinfo,
+    "gov24": fetch_gov24,
+    "fanfan": fetch_fanfan,
 }
 
 
