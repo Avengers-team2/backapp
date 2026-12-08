@@ -22,8 +22,6 @@ from app.api import (
     bookmark_api,
     subscription_api,
     payment_api,
-    ai_api,
-    mypage_api,
     post_api,
     support_api,
     auth_api,
@@ -65,11 +63,11 @@ def startup_check() -> None:
     else:
         print(f"{tag} PARAGRAPH_MODEL_DIR: 없음 → TF-IDF 모델로 대신 동작합니다")
 
-    weights = Path(os.getenv("FORECAST_MODEL_PATH", app_dir / "weights" / "final_model2_10.pth"))
+    weights = Path(os.getenv("FORECAST_MODEL_PATH", app_dir / "weights" / "final_model4_15.pth"))
     if weights.is_file():
-        print(f"{tag} weights/final_model2_10.pth: 있음")
+        print(f"{tag} weights/final_model4_15.pth: 있음")
     else:
-        print(f"{tag} weights/final_model2_10.pth: 없음 → 매출 예측 기능을 쓸 수 없습니다")
+        print(f"{tag} weights/final_model4_15.pth: 없음 → 매출 예측 기능을 쓸 수 없습니다")
 
     for key in ("GEMINI_API_KEY", "GEMINI_MODEL"):
         if os.getenv(key):
@@ -130,10 +128,8 @@ app.include_router(bookmark_api.router, prefix="/bookmarks", tags=["bookmarks"])
 app.include_router(subscription_api.router, prefix="/subscriptions", tags=["subscriptions"])
 app.include_router(payment_api.router, prefix="/payments", tags=["payments"])
 app.include_router(post_api.router, prefix="/post", tags=["posts"])
-app.include_router(mypage_api.router, prefix="/mypage", tags=["mypage"])
 app.include_router(auth_api.router, prefix="/auth", tags=["auth"])
 app.include_router(support_api.router, prefix="/support", tags=["support"])
-app.include_router(ai_api.router, prefix="/ai", tags=["ai"])
 app.include_router(s3_api.router, prefix="/upload", tags=["upload"])
 app.include_router(admin_auth_api.router, prefix="/admin", tags=["admin"])
 app.include_router(admin_notice_api.router, prefix="/admin/notices", tags=["admin"])
