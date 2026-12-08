@@ -36,7 +36,7 @@ from app.api import (
     admin_post_api,
     admin_payment_api,
     admin_sanction_api,
-    notification_api
+    notification_api,
     admin_log_api
 )
 
