@@ -1,8 +1,11 @@
 import asyncio
+import json
 import logging
+import tempfile
 import time
 from datetime import date
 from enum import Enum
+from pathlib import Path
 
 from fastapi import Depends, HTTPException, status
 
@@ -14,7 +17,9 @@ from app.util.support_util import normalize, to_category_group
 
 log = logging.getLogger(__name__)
 
-CACHE_TTL_SECONDS = 30 * 60
+CACHE_TTL_SECONDS = 6 * 60 * 60
+CACHE_FILE = Path(tempfile.gettempdir()) / "startfit_support_programs.json"
+DATE_FIELDS = ("start_date", "end_date")
 SUMMARY_LENGTH = 120
 
 STATUS_WORDS: dict[str, list[str]] = {
@@ -74,24 +79,60 @@ _lock = asyncio.Lock()
 _refreshing: asyncio.Task | None = None
 
 
+def _save_cache(rows: list[dict]) -> None:
+    data = [{**r, **{f: r[f].isoformat() if r[f] else None for f in DATE_FIELDS}} for r in rows]
+    try:
+        CACHE_FILE.write_text(json.dumps({"saved_at": time.time(), "rows": data}, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        log.warning("지원사업 캐시 파일 저장 실패: %s", e)
+
+
+def _load_cache() -> tuple[list[dict], float]:
+    try:
+        data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], 0.0
+    rows = [{**r, **{f: date.fromisoformat(r[f]) if r[f] else None for f in DATE_FIELDS}} for r in data["rows"]]
+    return rows, time.time() - data["saved_at"]
+
+
 async def _refresh() -> None:
     global _rows, _fetched_at
     results = await collect_all()
-    rows = [row for source_rows in results.values() for row in source_rows]
+    for row in _rows:
+        if row["source"] not in results:
+            results.setdefault(f"{row['source']}:previous", []).append(row)
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for source_rows in results.values():
+        for row in source_rows:
+            key = normalize(row["title"])
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
     if rows:
         _rows = rows
         _fetched_at = time.monotonic()
+        _save_cache(rows)
         log.info("지원사업 공고 %d건 로드", len(rows))
 
 
 async def load_programs() -> list[dict]:
-    global _refreshing
+    global _rows, _fetched_at, _refreshing
     if _rows:
         if time.monotonic() - _fetched_at >= CACHE_TTL_SECONDS and (_refreshing is None or _refreshing.done()):
             _refreshing = asyncio.create_task(_refresh())
         return _rows
     async with _lock:
         if not _rows:
+            cached, age = _load_cache()
+            if cached:
+                _rows = cached
+                _fetched_at = time.monotonic() - age
+                log.info("지원사업 캐시 파일에서 %d건 로드 (%.0f분 전 저장)", len(cached), age / 60)
+                if age >= CACHE_TTL_SECONDS:
+                    _refreshing = asyncio.create_task(_refresh())
+                return _rows
             await _refresh()
         if not _rows:
             raise CollectError("지원사업 공고를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -139,6 +180,8 @@ def _in_seoul(row: dict) -> bool:
     organization = row["organization"] or ""
     if any(name in title for name in OTHER_REGIONS):
         return False
+    if row.get("nationwide"):
+        return True
     if "서울" in row["regions"] or "서울" in title or "서울" in organization:
         return True
     return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
@@ -240,7 +283,7 @@ class SupportService:
 
         scored = [(r, *_score(r, status_words, specific_words, large_words)) for r in rows]
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [{**r, "_matched": True} for r, _, hit in scored if hit]
+        return [{**r, "_matched": hit} for r, _, hit in scored]
 
 
 def get_support_service(

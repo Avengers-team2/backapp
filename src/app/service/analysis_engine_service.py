@@ -43,7 +43,7 @@ MODEL_TAG = "model4_15"
 LIVE_DIR = APP_DIR / "data" / "analysis_result" / "live"
 
 # analysis 테이블에 저장하는 모델 버전 (30자 이내). 이 값이 다르면 옛 결과로 보고 다시 계산한다.
-MODEL_VERSION = "forecast-07c-v18"  # v18: 정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
+MODEL_VERSION = "forecast-07c-v19"  # v19: 경쟁 점수 = 행정동 순위 점수와 점포당 유동인구 점수의 평균. v18:정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
 
 # 점수 구간 기준. 팀이 정하기 전까지 비워 둔다. (항목별 몇 % 이상이면 몇 점인지)
 SCORE_CRITERIA: dict = {}
@@ -1317,7 +1317,7 @@ def budget_fit(context_data: ContextData | None, trdar: int, group: str, budget_
         return f"약 {round(amount_won / 100_000) * 10:,}만원"
 
     verdict = "예산이 필요한 금액보다 여유가 있습니다." if ratio >= 1.0 else "예산이 필요한 금액보다 부족합니다."
-    basis = (f"이 지역 평균을 바탕으로 한 대략적인 예측으로, 창업에 필요한 돈은 약 {manwon_text(cost)}로 보고 있습니다. "
+    basis = (f"이 지역 평균을 바탕으로 한 대략적인 예측으로, 창업 초기에 필요한 자금은 {manwon_text(cost)}로 보고 있습니다. "
              f"입력하신 예산은 {manwon_text(budget_max)}이라 {verdict} "
              f"다만 초기 자금에 들어가는 비용은 가게마다 차이가 커서 실제와 다를 수 있으니, 견적을 직접 확인해 보시기 바랍니다.")
     return _item(name, score, basis)
@@ -1347,7 +1347,28 @@ def competition(context_data: ContextData | None, trdar: int, group: str) -> dic
         basis = (f"선택한 상권이 속한 행정동에는 비슷한 업종의 점포가 {mine}개 있습니다. "
                  f"같은 업종이 있는 다른 행정동과 비교하면 점포가 적은 편입니다. "
                  f"경쟁 부담이 상대적으로 작아, 자리를 잡기 수월할 수 있습니다.")
+    # 점포당 유동인구 가점: 같은 업종 묶음 상권 중 점포 한 곳이 맡는 유동인구가 많을수록 최대 COMP_TRAFFIC_BONUS_MAX 점
+    mine_tps = _traffic_per_store(area)
+    tps_all = {}
+    for (area_key, area_group), other in context_data.by_area_group.items():
+        if area_group == group:
+            value = _traffic_per_store(other)
+            if value is not None:
+                tps_all[area_key] = value
+    if mine_tps is not None and str(trdar) in tps_all and len(tps_all) >= 2:
+        traffic_score = _percentile_below(tps_all, str(trdar))
+        base = (base + traffic_score) / 2  # 행정동 순위 점수와 점포당 유동인구 점수를 같은 비중으로 평균
+        basis += (f" 이 상권은 가게 한 곳당 유동인구가 같은 업종 상권의 {traffic_score:.0f}%보다 많아서, "
+                  f"손님을 나눠 가져도 여유가 있는 편입니다.")
     return _item(name, base, basis)
+
+
+def _traffic_per_store(area) -> float | None:
+    """상권 한 곳의 점포 한 곳당 하루 유동인구 (새벽·오전·오후·저녁 합 ÷ 점포 수)"""
+    values = [area.traffic.get(key) for key in ("새벽", "오전", "오후", "저녁")]
+    if any(value is None or value != value for value in values) or not area.store_count:
+        return None
+    return sum(values) / area.store_count
 
 
 def stability(context_data: ContextData | None, trdar: int, group: str) -> dict:

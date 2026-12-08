@@ -33,6 +33,7 @@ _CATEGORY_TO_GROUP: dict[str, CategoryGroupEnum] = {
     "금융": CategoryGroupEnum.FUNDING,
     "사업화": CategoryGroupEnum.BUSINESS,
     "창업": CategoryGroupEnum.BUSINESS,
+    "고용창업": CategoryGroupEnum.BUSINESS,
     "멘토링컨설팅교육": CategoryGroupEnum.EDUCATION,
     "창업교육": CategoryGroupEnum.EDUCATION,
     "경영": CategoryGroupEnum.EDUCATION,
@@ -42,6 +43,7 @@ _CATEGORY_TO_GROUP: dict[str, CategoryGroupEnum] = {
     "판로해외진출": CategoryGroupEnum.MARKET,
     "수출": CategoryGroupEnum.MARKET,
     "내수": CategoryGroupEnum.MARKET,
+    "유통판로": CategoryGroupEnum.MARKET,
     "기술": CategoryGroupEnum.TECH_HR,
     "인력": CategoryGroupEnum.TECH_HR,
 }
@@ -49,7 +51,7 @@ _CATEGORY_TO_GROUP: dict[str, CategoryGroupEnum] = {
 def to_category_group(category: str | None) -> CategoryGroupEnum:
     if not category:
         return CategoryGroupEnum.ETC
-    key = re.sub(r"[\sㆍ·,/]+", "", category)
+    key = re.sub(r"[\sㆍ·∙,/]+", "", category)
     return _CATEGORY_TO_GROUP.get(key, CategoryGroupEnum.ETC)
 
 
