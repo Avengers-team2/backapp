@@ -1,4 +1,4 @@
-name: backapp
+name: startfit
 channels:
     - conda-forge
     - defaults
