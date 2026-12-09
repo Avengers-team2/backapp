@@ -113,10 +113,10 @@ def check_funding(finance: FinanceRaw) -> FinanceCheck:
         return FinanceCheck(label=label, original=None, formula=None, result="근거 누락")
 
     parts = [to_manwon(item.amount) for item in finance.funding if item.amount is not None]
-    original = " + ".join(parts)
+    original = to_manwon(fund)   # 원문 수치 칸에는 합계만 (구성 항목은 계산식 칸에)
 
     # 계산식: "4,500만 원 + 3,000만 원 = 7,500만 원"
-    formula = original + f" = {to_manwon(fund)}"
+    formula = " + ".join(parts) + f" = {to_manwon(fund)}"
 
     # 모은 돈이 쓸 돈보다 많은지/적은지 설명 붙이기
     gap = fund - cost
@@ -146,7 +146,7 @@ def check_sales(finance: FinanceRaw) -> FinanceCheck:
         return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
     calculated = price * customers * days
-    formula = f"{price:,}원 x {customers}명 x {days}일 = {calculated:,}원"
+    formula = f"{price:,}원 × {customers}명 × {days}일 = {to_manwon(calculated)}"
 
     if is_match(original, calculated):
         result = "일치"

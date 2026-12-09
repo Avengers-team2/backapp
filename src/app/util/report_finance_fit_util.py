@@ -133,7 +133,7 @@ def _opening(check: FinanceCheck) -> str:
 
 
 def _fix_text(check: FinanceCheck, issues: list[Issue]) -> str:
-    first = "계산은 맞아요. " + _opening(check)
+    first = "계산은 맞아요."   # 원문 수치는 표의 '원문 수치' 칸에 이미 있으므로 다시 인용하지 않는다
     missing = [i["name"] for i in issues if "note" not in i]
     notes = [i["note"] for i in issues if "note" in i]
     second_parts = []
@@ -155,8 +155,8 @@ def build_finance_fit(finance: FinanceRaw, checks: list[FinanceCheck], plan_text
         try:
             if c.result == "불일치":
                 fit, reason = "REVIEW", "계산 불일치 · 계산을 다시 확인"
-                fix = f"{_opening(c)} 검산 결과는 {c.formula}입니다. 계산을 다시 확인해 주세요." if c.formula \
-                    else f"{_opening(c)} 계산을 다시 확인해 주세요."
+                # 검산식은 표의 '검산 · 수정 방법' 칸에 이미 있으므로 문단에서는 반복하지 않는다
+                fix = "적힌 값과 검산 값이 다릅니다. 계산을 다시 확인해 주세요."
             elif c.result == "근거 누락":
                 fit, reason = "UNKNOWN", "정보 누락 · 계산에 필요한 값이 없음"
                 fix = f"{_opening(c)} 계산에 필요한 값이 없어 검산하지 못했습니다. 계산에 쓴 항목과 금액을 기획서에 적어 주세요."

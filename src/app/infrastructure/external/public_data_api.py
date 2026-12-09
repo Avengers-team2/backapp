@@ -98,7 +98,7 @@ async def fetch_mss(client: httpx.AsyncClient) -> list[Row]:
     rows: list[Row] = []
     for page in range(1, MSS_MAX_PAGES + 1):
         res = await client.get(MSS_URL, params={
-            "serviceKey": DATA_GO_KR_API_KEY,
+            "serviceKey": SUPPORT_EXTRA_API_KEY,
             "pageNo": page, "numOfRows": MSS_PAGE_SIZE,
         })
         items = _xml_items_or_raise(res, "mss")
@@ -117,6 +117,7 @@ def _normalize_mss(item: ET.Element) -> Row:
         title=raw.get("title"),
         summary=strip_html(raw.get("dataContents")),
         organization="중소벤처기업부",
+        nationwide=True,
         start_date=parse_date(raw.get("applicationStartDate")),
         end_date=parse_date(raw.get("applicationEndDate")),
         detail_url=raw.get("viewUrl"),

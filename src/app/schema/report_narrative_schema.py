@@ -53,3 +53,11 @@ class ReportNarrative(BaseModel):
         default="",
         description="최종 의견 2~3문장. 무엇부터 어떤 순서로 보완할지",
     )
+
+
+# 최종 의견만 다듬을 때 쓰는 출력 형식 (report_narrative_service.write_final_opinion)
+class FinalOpinionPolish(BaseModel):
+    final_opinion: str = Field(
+        default="",
+        description="최종 의견 3~4개 문단, 문단 사이는 빈 줄. 전체 400~600자 안팎. 재료에 있는 숫자·판정·항목 이름만 사용",
+    )

@@ -94,10 +94,69 @@ def build_item_gaps(item_key: str, item_name: str, matched_texts: list[str], spe
     return gaps
 
 
+# 평가 의견 문장용 짧은 요소 이름 (체크리스트 이름이 길어서 60자 안팎에 맞추려고 따로 둔다)
+ELEMENT_SHORT_NAMES = {
+    "핵심 상품·서비스": "핵심 상품", "경쟁사·기존 업체 대비 차이": "차별점", "가격·구성": "가격 구성",
+    "타깃 고객": "타깃 고객", "상권·입지 범위": "입지 범위", "경쟁 점포 현황": "경쟁 점포", "수요 근거(조사·통계)": "수요 근거",
+    "가격(객단가)": "객단가", "매출 산출 근거": "매출 근거", "비용 구성": "비용 구성", "손익분기·회수 계획": "손익분기",
+    "홍보 채널": "홍보 채널", "실행 시기·기간": "실행 시기", "혜택·예산": "혜택 예산",
+    "인력 구성": "인력", "영업시간·운영 방식": "영업 방식", "준비 일정": "준비 일정", "재료·공급처": "재료 공급",
+    "위험 요인": "위험 요인", "대응 방안": "대응 방안",
+}
+
+
+def _josa(word: str, with_batchim: str, without: str) -> str:
+    last = word[-1:]
+    if "가" <= last <= "힣":
+        return word + (with_batchim if (ord(last) - 0xAC00) % 28 else without)
+    return word + with_batchim
+
+
+def _names(names: list[str]) -> str:
+    return "·".join(ELEMENT_SHORT_NAMES.get(n, n) for n in names)   # 항목당 요소가 최대 4개라 자르지 않는다
+
+
+def build_item_summary(item_key: str, item_name: str, matched_texts: list[str], specific_count: int) -> str:
+    """2번 표의 '평가 의견'. 갖춘 요소를 앞에, 빠진 요소·수치 부족을 뒤에 한 번만 쓴 한 문장 (규칙, 같은 입력이면 같은 문장)."""
+    # 1) 관련 문단이 없으면 항목 전체 누락
+    if not matched_texts:
+        return "관련 내용을 찾지 못했습니다."
+    present, missing = check_elements(item_key, matched_texts)
+    no_number = specific_count == 0
+    # 2) 문단은 있는데 체크리스트 요소를 하나도 못 찾은 경우
+    if not present:
+        tail = "핵심 요소와 금액·인원·기간 같은 수치가 보이지 않습니다." if no_number \
+            else f"{_josa(_names(missing), '은', '는')} 보이지 않습니다."
+        return f"관련 문단은 있지만 {tail}"
+    have = _josa(_names(present), "은", "는")
+    # 3) 요소를 모두 갖춘 경우
+    if not missing:
+        if no_number:
+            return f"{have} 다뤘지만 금액·인원·기간 같은 수치가 부족합니다."
+        return f"{_josa(_names(present), '을', '를')} 수치와 함께 구체적으로 다뤘습니다."
+    # 4) 일부만 갖춘 경우 (수치까지 없으면 뒤에 같이 쓴다)
+    lack = _names(missing)
+    if no_number:
+        return f"{have} 다뤘지만 {_josa(lack, '과', '와')} 수치가 보이지 않습니다."
+    return f"{have} 다뤘지만 {_josa(lack, '은', '는')} 보이지 않습니다."
+
+
 def build_key_strengths(items, item_names: dict, specific_counts: dict) -> list[str]:
     # 점수 4 이상 항목을 점수 높은 순으로 최대 3개
     top = sorted([i for i in items if i.score >= 4], key=lambda i: -i.score)[:3]
     return [f"{item_names[i.item_key]}: 구체적 문단 {specific_counts[i.item_key]}개로 내용이 뒷받침됩니다" for i in top]
+
+
+def short_problem(problem: str, limit: int = 24) -> str:
+    """개요에 인용하는 문제 문구를 짧게: 괄호 속 원문·"[상권]" 태그·끝의 "오류"를 떼고, 길면 단어 경계에서 자른다.
+    예: "창업 비용 합계 수치 오류 (원문: 10,500만 원)" → "창업 비용 합계 수치" """
+    text = re.sub(r"^\[[^\]]+\]\s*", "", problem or "")
+    text = re.sub(r"\s*[(（].*$", "", text).strip()
+    text = re.sub(r"\s*오류$", "", text).strip()
+    if len(text) > limit:
+        cut = text.rfind(" ", 0, limit + 1)
+        text = text[:cut if cut > 8 else limit].rstrip(" ,·")
+    return text or problem
 
 
 def build_summary(head: str, items, item_names: dict, total_paragraphs: int, total_specific: int,
@@ -113,7 +172,7 @@ def build_summary(head: str, items, item_names: dict, total_paragraphs: int, tot
     if best.score != worst.score:
         sentences.append(f"가장 충실한 항목은 {item_names[best.item_key]}, 가장 부족한 항목은 {item_names[worst.item_key]}입니다.")
     if suggestions:
-        sentences.append(f"가장 먼저 보완할 점은 “{suggestions[0].problem}”입니다.")
+        sentences.append(f"가장 먼저 보완할 점은 “{short_problem(suggestions[0].problem)}”입니다.")
     return " ".join(sentences)
 
 
