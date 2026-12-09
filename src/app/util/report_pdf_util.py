@@ -116,7 +116,7 @@ def _style(name, size_leading, font=None, color=TEXT, **kw):
     return ParagraphStyle(name, fontName=font or FONT, fontSize=size, leading=leading, textColor=color, **kw)
 
 
-FOCUS_NAME_T, FOCUS_REASON_T = (9.5, 13), (8.5, 11.5)   # 먼저 확인할 3가지: 항목 제목 · 설명 (size, leading). 글자 크기는 그대로, 행간만 14→13 · 12→11.5
+FOCUS_NAME_T, FOCUS_REASON_T = (9.5, 13), (8.5, 11.5)   # 먼저 확인할 N가지: 항목 제목 · 설명 (size, leading). 글자 크기는 그대로, 행간만 14→13 · 12→11.5
 
 STYLES = {
     "title": _style("title", (22, 30), FONT_BOLD, NAVY),
@@ -364,7 +364,7 @@ SCORE_PAD, SCORE_GAP = 14, S8
 FIT_REVIEW_BELOW = 60   # 상권 적합도가 이 점수 미만이면 Orange 막대
 
 
-def _score_card(result: ReportAiResult, width: float, fit_score=None, height=None):
+def _score_card(result: ReportAiResult, width: float, fit_score=None, height=None, reference: bool = False):
     total = result.total_score
     t_grade = result.total_grade or total_grade(total)
     color = _grade_color(t_grade)
@@ -382,7 +382,9 @@ def _score_card(result: ReportAiResult, width: float, fit_score=None, height=Non
             ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
             ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]))
-        inner += [Spacer(1, S12), note, Spacer(1, S4), _hbar(fit_score, bar_color, inner_w, S4, track=LINE)]
+        inner += [Spacer(1, S12), note, Spacer(1, S4), _hbar(fit_score, GRAY_HEX if reference else bar_color, inner_w, S4, track=LINE)]
+        if reference:
+            inner += [Spacer(1, S4), _p(REFERENCE_NOTE, "gauge_note")]
     card = Table([[inner]], colWidths=[width], rowHeights=[height] if height else None)
     card.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(GRADE_BG.get(t_grade or "", GRAY_LIGHT_HEX))),
@@ -418,7 +420,8 @@ def _item_bars(result: ReportAiResult, width: float):
     return t
 
 
-# 먼저 확인할 3가지: 상권 '검토 필요' 이상(괴리 큰 순) → 재무 불일치 → 근거 누락 → 우선순위 '높음' 제안 → 점수가 낮은 항목 순으로 3개
+# 먼저 확인할 N가지(최대 3): 상권 '검토 필요' 이상(괴리 큰 순) → 재무 불일치 → 근거 누락 → 우선순위 '높음' 제안 → 점수가 낮은 항목 순.
+# 100점 항목은 확인할 것이 없으므로 넣지 않고, 채울 것이 3개 미만이면 있는 만큼만 보여 준다.
 _AREA_GRADE_RANK = {"검토 필요": 2, "최우선": 3}
 
 
@@ -450,6 +453,8 @@ def _focus_points(result: ReportAiResult, area_comparison=None) -> list[tuple[st
         if s.priority == "높음" and not s.problem.startswith(AREA_TAG_PREFIX) and not any(lb in s.problem for lb in finance_labels):
             points.append((_short(s.problem, 34), _short(re.split(r"(?<=[.다요])\s", s.action.strip())[0], 400)))
     for item in sorted(result.llm.items, key=lambda i: i.score):
+        if item_score(item.score) >= 100:
+            continue
         gap = item.gaps[0] if item.gaps else item.evidence.judgment
         points.append((ITEM_LABELS.get(item.item_key, item.item_key),
                        f"평가 {item_score(item.score)}점입니다. {_short(gap, 400)}"))
@@ -513,7 +518,7 @@ def _focus_box(result: ReportAiResult, area_comparison=None):
     ]
     style += [("BOTTOMPADDING", (0, r), (-1, r), FOCUS_ITEM_GAP) for r in range(len(rows) - 1)]
     inner.setStyle(TableStyle(style))
-    return KeepTogether([_card([_colored("먼저 확인할 3가지", ACCENT_ORANGE, "label"), Spacer(1, FOCUS_TITLE_GAP), inner],
+    return KeepTogether([_card([_colored(f"먼저 확인할 {len(points)}가지", ACCENT_ORANGE, "label"), Spacer(1, FOCUS_TITLE_GAP), inner],
                                bg=ORANGE_LIGHT, border=colors.HexColor("#F5D5B8"), bar=ORANGE, pad_v=FOCUS_PAD_V, pad_h=FOCUS_PAD_H)])
 
 
@@ -524,9 +529,10 @@ def _summary_block(result: ReportAiResult, area_comparison=None, tiles=None) -> 
     fit_score = _get(_get(area_comparison, "fit") or {}, "score")
     bars_inner = [_colored("항목별 등급", NAVY_HEX, "label"), Spacer(1, S8), _item_bars(result, right_w - 2 * S16)]
     # 왼쪽 점수 카드와 오른쪽 항목별 등급 카드는 키가 같아야 해서, 둘의 높이를 재서 큰 쪽에 맞춘다
-    height = max(_flow_height(_score_card(result, left_w, fit_score), left_w), _flow_height(_card(bars_inner, width=right_w), right_w))
+    reference = _area_mismatch(area_comparison)
+    height = max(_flow_height(_score_card(result, left_w, fit_score, reference=reference), left_w), _flow_height(_card(bars_inner, width=right_w), right_w))
     bars = _card(bars_inner, bg=colors.white, border=LINE, width=right_w, height=height)
-    top = Table([[_score_card(result, left_w, fit_score, height), "", bars]], colWidths=[left_w, gap, right_w])
+    top = Table([[_score_card(result, left_w, fit_score, height, reference), "", bars]], colWidths=[left_w, gap, right_w])
     top.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
@@ -553,12 +559,10 @@ def _overview(llm, connected: bool, area_comparison=None, data_quarter=None, pre
         region, place, industry = _area_names(_area_rows(area_comparison))
         where = " · ".join(x for x in (region, place, industry) if x)
         quarter = _get(area_comparison, "baseQuarterLabel", "base_quarter_label") or data_quarter
-        forecast = _get(area_comparison, "forecastQuarterLabel", "forecast_quarter_label") or predict_quarter
         if where:
             lines.append(_p(f"연결한 상권: {where}", "cell_bold"))
-        basis = [x for x in (f"데이터 기준: {quarter}" if quarter else None, f"예측 분기: {forecast}" if forecast else None) if x]
-        if basis:
-            lines.append(_p(" / ".join(basis), "small"))
+        if quarter:   # 예측값은 쓰지 않는다. 상권 값은 기준 분기의 실제 매출이다.
+            lines.append(_p(f"상권 값은 {quarter} 실제 매출 기준", "small"))
         lines += [Spacer(1, S4), _ph(_area_conclusion(area_comparison)), Spacer(1, S4)]
     if llm.business_item:
         lines.append(_p(f"사업 아이템: {llm.business_item}"))
@@ -579,7 +583,19 @@ _SENTENCE_END = re.compile(r"[.!?]\s*$|(?:다|요|니다)\s*$")
 _STRENGTH_QUOTE = re.compile(r"^수치 근거가 있습니다: “(.+)”$", re.S)
 
 
-def _readable_strength(text: str) -> str | None:
+# 항목 맥락이 보이는 표 문장: "표에 수치가 있습니다 (6,500원 · 1위)" 대신 어떤 내용을 표로 정리했는지 밝힌다
+TABLE_CONTEXT = {
+    "item_differentiation": "메뉴·가격·차별점을 표로 정리했습니다",
+    "market_customer": "고객·상권·경쟁 현황을 표로 정리했습니다",
+    "business_model_profit": "매출·비용 항목을 표로 정리했습니다",
+    "marketing": "홍보 방법·예산을 표로 정리했습니다",
+    "operation_plan": "인력·일정을 표로 정리했습니다",
+    "risk_management": "위험 요인과 대비책을 표로 정리했습니다",
+}
+_RANK_TOKEN = re.compile(r"^\d+\s*위$")   # "1위" 같은 순위는 보여 줄 수치로 쓰지 않는다
+
+
+def _readable_strength(text: str, item_key: str | None = None) -> str | None:
     """잘된 점 한 줄을 읽기 좋게. 보여 줄 수 없으면 None (그 불릿은 뺀다).
     - "수치 근거가 있습니다"는 인용에 숫자 + 단위가 있을 때만 쓴다 (없으면 불릿 생략)
     - 표 칸을 이어 붙인 조각은 "표에 수치가 있습니다 (금액 …)"로 줄이고, 괄호 속에 보여 줄 수치가 없으면 불릿 생략
@@ -595,6 +611,9 @@ def _readable_strength(text: str) -> str | None:
         return None
     if _SENTENCE_END.search(quote):
         return text
+    if item_key in TABLE_CONTEXT:
+        shown = [n for n in numbers if not _RANK_TOKEN.match(n)]
+        return f"{TABLE_CONTEXT[item_key]} ({' · '.join(shown[:2])} 등)" if shown else None
     return f"표에 수치가 있습니다 ({' · '.join(numbers[:3])})"
 
 
@@ -619,7 +638,7 @@ def _item_detail(item, grade):
         m = _STRENGTH_QUOTE.match(text.strip())
         if m and quote_key and _norm_key(m.group(1)) == quote_key:
             continue
-        shown = _readable_strength(text)
+        shown = _readable_strength(text, item.item_key)
         if shown:
             strengths.append(shown)
     if strengths:
@@ -710,6 +729,15 @@ def _area_rows(area_comparison) -> list:
     return [r for r in rows if isinstance(r, dict)]
 
 
+REFERENCE_NOTE = "지역·업종 불일치 — 참고용"
+
+
+def _area_mismatch(area_comparison) -> bool:
+    """연결한 상권과 기획서의 지역 또는 업종이 '검토 필요'(불일치)인지. 맞으면 상권 비교 점수는 참고용으로만 본다."""
+    return any(_get(r, "group") == "required" and _get(r, "key") in ("region", "industry") and _get(r, "result") == "DIFF"
+               for r in _area_rows(area_comparison))
+
+
 def _area_names(rows: list) -> tuple[str | None, str | None, str | None]:
     """(지역, 상권 이름, 업종). 지역·업종 행의 상권 분석 값을 쓴다."""
     by_key = {r.get("key"): r for r in rows}
@@ -733,6 +761,9 @@ def _area_section(area_comparison, title: str = "2. 상권 대비 핵심 가정 
         section = _get(r, "planSection", "plan_section")
         plan_value = _get(r, "planValue", "plan_value") or "기획서에 없음"
         plan = [_p(plan_value + (f" ({section})" if section and _get(r, "planValue", "plan_value") else ""), "cell")]
+        plan_note = _get(r, "planNote", "plan_note")
+        if plan_note:   # 판단 근거 (예: 행정동과 법정동이 달라도 같은 구에서 상권명이 기획서에 있음)
+            plan += [Spacer(1, S4), _p(plan_note, "cell_small")]
         quote = _get(r, "planQuote", "plan_quote")
         if quote:   # 원문은 여기 한 번만 보여 준다 (보완 문장에서는 다시 인용하지 않는다)
             plan += [Spacer(1, S4), _p(f"원문: {quote}", "cell_small")]
@@ -757,7 +788,7 @@ def _area_section(area_comparison, title: str = "2. 상권 대비 핵심 가정 
         if fit in ("REVIEW", "CRITICAL"):
             highlight[i] = ROW_REVIEW_BG
     fit_info = _get(area_comparison, "fit") or {}
-    fit_line = [_p(f"상권 적합도 {_get(fit_info, 'score')}점 · 산식 {_get(fit_info, 'formula')}", "small"), Spacer(1, S8)] if _get(fit_info, "score") is not None else []
+    fit_line = [_p(f"상권 적합도 {_get(fit_info, 'score')}점" + (f" ({REFERENCE_NOTE})" if _area_mismatch(area_comparison) else "") + f" · 산식 {_get(fit_info, 'formula')}", "small"), Spacer(1, S8)] if _get(fit_info, "score") is not None else []
     return _section(title) + [
         _p("연결한 상권 분석 값과 기획서의 핵심 가정을 대조한 결과입니다. 판정은 적합 · 보완 · 검토 필요 · 최우선 순으로 심각합니다.", "small"),
         Spacer(1, S4), *fit_line, Spacer(1, S4),
@@ -769,8 +800,10 @@ _GRADE_TO_FIT = {"적합": "FIT", "보완": "SUPPLEMENT", "검토 필요": "REVI
 _GRADE_RANK = {"적합": 0, "보완": 1, "검토 필요": 2, "최우선": 3}
 
 
-def _tile(label: str, value: str, grade: str, width: float, value_h: float, tile_h: float):
+def _tile(label: str, value: str, grade: str, width: float, value_h: float, tile_h: float, reference: bool = False):
     fit = _GRADE_TO_FIT.get(grade, "UNKNOWN")
+    if reference and fit == "FIT":   # 지역·업종이 다르면 '적합'을 믿을 수 없으므로 회색 '참고'로
+        fit, grade = "UNKNOWN", "참고"
     accent = colors.HexColor(FIT_STYLE[fit][0])
     inner_w = width - 2 * S16
     bar = Drawing(inner_w, 3)
@@ -793,6 +826,7 @@ def _tile(label: str, value: str, grade: str, width: float, value_h: float, tile
 
 
 def _area_tiles(area_comparison):
+    reference = _area_mismatch(area_comparison)
     by = {_get(r, "key"): r for r in _area_rows(area_comparison)}
     tiles = []
     sales = by.get("avgMonthlySales")
@@ -816,7 +850,7 @@ def _area_tiles(area_comparison):
     tile_h = S16 + 3 + S12 + T_CAPTION[1] + S8 + value_h + S8 + PILL_H + S16   # 위 패딩 + 포인트 바 + 간격 + 라벨 + 간격 + 값 + 간격 + 배지 + 아래 패딩
     cells, widths = [], []
     for i in range(3):
-        cells.append(_tile(*tiles[i], width, value_h, tile_h) if i < len(tiles) else "")
+        cells.append(_tile(*tiles[i], width, value_h, tile_h, reference) if i < len(tiles) else "")
         widths.append(width)
         if i < 2:
             cells.append("")
@@ -831,7 +865,7 @@ def _area_tiles(area_comparison):
 def _area_conclusion(area_comparison) -> str:
     rows = [r for r in _area_rows(area_comparison) if _get(r, "grade")]
     fit = _get(_get(area_comparison, "fit") or {}, "score")
-    head = f"상권 적합도는 {fit}점이에요. " if fit is not None else ""
+    head = f"상권 적합도는 {fit}점이에요{' (' + REFERENCE_NOTE + ')' if _area_mismatch(area_comparison) else ''}. " if fit is not None else ""
     worst = max(rows, key=lambda r: (_GRADE_RANK.get(_get(r, "grade"), 0), abs(float(_get(r, "diffRate", "diff_rate") or 0))), default=None)
     if not worst or _GRADE_RANK.get(_get(worst, "grade"), 0) == 0:
         return head + "기획서의 핵심 가정이 상권 값과 크게 어긋나지 않아요."
@@ -849,7 +883,6 @@ def _limits_text(has_area: bool, data_source, data_quarter) -> str:
         if data_source and data_quarter:
             parts.append(f"이 보고서의 상권 수치는 {data_source}의 {data_quarter} 자료입니다.")
         parts.append("지역과 업종의 평균값이며 개별 점포의 실적을 뜻하지 않습니다.")
-        parts.append("예측 매출은 모델의 추정치로 실제와 다를 수 있습니다.")
     else:
         parts.append("이 보고서는 기획서 내용을 기준으로 검토했습니다.")
     parts.append("기획서에 없는 정보와 보유 데이터로 확인할 수 없는 항목은 '정보 누락'과 '검증 불가'로 표시했습니다.")
@@ -1065,7 +1098,7 @@ def _build_form_b(result: ReportAiResult, finance_fit, area_comparison, area_adj
 #  area_comparison  : 저장된 상권 비교 dict. 비교 행이 있으면 양식 B(상권 기반 사업성 검토), 없으면 양식 A(기획서 완성도 검토)
 #  area_adjustment  : 항목별 상권 반영 점수 (양식 B 의 항목별 평가에 표시)
 #  data_source, data_quarter : 한계 안내에 쓸 상권 자료 출처·기준 분기 (모르면 None → 그 문장 생략)
-#  predict_quarter  : 개요에 쓸 예측 분기 (모르면 None)
+#  predict_quarter  : 쓰지 않는다 (예측값은 보고서에 싣지 않음. 호출부 호환용으로만 남김)
 def build_report_pdf(result: ReportAiResult, source_file_name: str, finance_fit=None, area_comparison=None, area_adjustment=None,
                      data_source: str | None = None, data_quarter: str | None = None,
                      predict_quarter: str | None = None) -> bytes:

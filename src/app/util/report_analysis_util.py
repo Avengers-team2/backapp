@@ -7,7 +7,7 @@
 - 업종 이름: DB 에는 업종 소분류 코드(CS100004 등)만 저장된다 -> ML 업종 이름표(analysis_insights.industry_name)로 바꾼다.
 - 제목/상권 이름: 상권 분석 저장 목록(analysis_service.input_title)과 같은 "상권 이름 · 업종 이름" 모양.
 """
-from app.util.industry_map_util import label_by_code
+from app.util.industry_map_util import label_by_code, screen_name_by_code
 from app.util.trdar_util import find_trdar
 
 
@@ -36,6 +36,11 @@ def industry_name(code: str | None) -> str:
         pass
     label = label_by_code(code)
     return label.split(" > ")[-1] if label else code
+
+
+# 보고서(PDF·상권 비교)에 보여줄 업종 이름: 상권 분석 화면에서 쓰는 이름 (예: CS100010 → "커피 전문점"). 없으면 ML 업종 이름
+def screen_industry_name(code: str | None) -> str:
+    return screen_name_by_code(code) or industry_name(code)
 
 
 # 목록·결과 화면에 보여줄 상권 분석 요약 (dict 키는 스키마 필드 이름과 같다)

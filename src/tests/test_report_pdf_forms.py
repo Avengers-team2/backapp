@@ -95,7 +95,8 @@ class PdfFormTests(unittest.TestCase):
         self.assertIn("-475만 원", finance)
         overview = self.tb[self.tb.index("1. 개요"):self.tb.index("2. 상권 대비")]
         self.assertIn("연결한 상권", overview)
-        self.assertIn("데이터 기준: 2025년 4분기", overview)
+        self.assertIn("상권 값은 2025년 4분기 실제 매출 기준", overview)
+        self.assertNotIn("예측 분기", overview)
         self.assertIn("가장 큰 괴리는 동일 업종 평균 월매출", overview)
 
     def test_b_form_items_show_area_deduction_and_limits(self):
@@ -103,7 +104,7 @@ class PdfFormTests(unittest.TestCase):
         self.assertIn("상권 반영 40점", items)
         self.assertIn("[상권]", items)
         self.assertIn("지역과 업종의 평균값이며 개별 점포의 실적을 뜻하지 않습니다.", self.tb)
-        self.assertIn("예측 매출은 모델의 추정치", self.tb)
+        self.assertNotIn("예측 매출은 모델의 추정치", self.tb)   # 예측값은 쓰지 않는다
 
     def test_b_form_opinion_order_area_first(self):
         opinion = self.tb[self.tb.index("6. 최종 의견"):]

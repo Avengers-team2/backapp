@@ -100,6 +100,19 @@ def _josa(word: str, with_batchim: str, without: str) -> str:
     return word + with_batchim
 
 
+_DIGIT_EURO = {"0": "으로", "3": "으로", "6": "으로"}   # 영·삼·육은 받침이 있다
+
+
+def _euro(word: str) -> str:
+    """"(으)로" 붙이기: 받침 없음·ㄹ 받침 → 로, 그 밖의 받침 → 으로 (길동 → 길동으로, 서울 → 서울로)."""
+    word = word.strip()
+    last = word[-1:]
+    if "가" <= last <= "힣":
+        batchim = (ord(last) - 0xAC00) % 28
+        return word + ("로" if batchim in (0, 8) else "으로")
+    return word + _DIGIT_EURO.get(last, "로")
+
+
 def _won(amount: int | None) -> str | None:
     return f"{amount // 10000:,}만 원" if amount else None
 
@@ -238,10 +251,10 @@ def _area_advice(row: dict) -> tuple[str, str] | None:
     if differs and a and p:
         if key == "mainAge":
             return (f"주 고객 연령대 근거",
-                    f"상권 데이터에서 매출 비중이 가장 큰 연령대는 {a}로 나와요. 기획서가 주 고객으로 잡은 {p}의 근거로 인근 직장 인구 수나 "
+                    f"상권 데이터에서 매출 비중이 가장 큰 연령대는 {_euro(a)} 나와요. 기획서가 주 고객으로 잡은 {p}의 근거로 인근 직장 인구 수나 "
                     f"점심 시간대 후보지 앞 유동인구를 직접 세어 본 결과를 넣고, {a} 고객을 위한 메뉴나 시간대도 함께 설계해 보세요.")
         if key == "genderShare":
-            return ("고객 성별 근거", f"상권 매출은 {a}인데 기획서는 {p}로 잡았어요. 이 성별 고객을 끌어올 메뉴와 홍보 방식을 정해 적어 보세요.")
+            return ("고객 성별 근거", f"상권 매출은 {a}인데 기획서는 {_euro(p)} 잡았어요. 이 성별 고객을 끌어올 메뉴와 홍보 방식을 정해 적어 보세요.")
         if key == "peakTime":
             return ("피크 시간대 운영", f"상권의 피크 시간대는 {a}인데 기획서는 {_josa(p, '이에요', '예요')}. 영업 시간표를 피크 시간대에 맞춰 인력과 준비 시간을 다시 배치해 보세요.")
         if key == "topWeekday":
@@ -253,10 +266,10 @@ def _area_advice(row: dict) -> tuple[str, str] | None:
                     f"기획서의 예상 매출 {p}은 상권 점포당 평균 월매출 {a}보다 {gap}잡혀 있어요. 좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, "
                     f"상권 평균과 다른 이유를 한 줄로 적어 보세요.")
         if key == "sameStoreCount":
-            return ("경쟁 점포 파악", f"상권 데이터의 동종 점포는 {a}인데 기획서는 {p}로 적었어요. 직접 걸어서 확인한 경쟁 점포 목록을 만들고 우리 가게와 다른 점을 비교해 적어 보세요.")
+            return ("경쟁 점포 파악", f"상권 데이터의 동종 점포는 {a}인데 기획서는 {_euro(p)} 적었어요. 직접 걸어서 확인한 경쟁 점포 목록을 만들고 우리 가게와 다른 점을 비교해 적어 보세요.")
         if key in ("region", "industry"):
             return (f"상권 분석과 기획서의 {label} 차이",
-                    f"상권 분석은 {a}인데 기획서는 {p}로 적혀 있어요. 둘 중 하나로 {label} 기준을 맞추거나, 다른 이유를 한 줄로 적어 보세요.")
+                    f"상권 분석은 {a}인데 기획서는 {_euro(p)} 적혀 있어요. 둘 중 하나로 {label} 기준을 맞추거나, 다른 이유를 한 줄로 적어 보세요.")
         return (f"{label} 차이", f"상권 데이터의 {_josa(label, '은', '는')} {a}인데 기획서는 {_josa(p, '이에요', '예요')}. 차이가 나는 이유를 한 줄로 적어 보세요.")
     if missing:   # 값은 맞지만 근거가 빠진 경우 (근거 보완)
         names = ", ".join(missing[:2])
@@ -551,10 +564,29 @@ AREA_ON_SENTENCE = "상권 비교 결과도 함께 반영했어요."
 AREA_OFF_SENTENCE = "이 의견은 기획서 내용을 기준으로 정리했어요."
 
 
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+def dedupe_opinion_sentences(opinion: str) -> str:
+    """최종 의견에서 같은 문장이 두 번 나오지 않게 한다. 문단 구조는 그대로 두고, 앞에서 이미 나온 문장만 뺀다."""
+    seen: set[str] = set()
+    paragraphs = []
+    for para in re.split(r"\n\s*\n", (opinion or "").strip()):
+        kept = []
+        for sentence in _SENTENCE_SPLIT.split(para.strip()):
+            key = re.sub(r"\s+", "", sentence)
+            if key and key not in seen:
+                seen.add(key)
+                kept.append(sentence)
+        if kept:
+            paragraphs.append(" ".join(kept))
+    return "\n\n".join(paragraphs)
+
+
 def add_area_scope_to_opinion(opinion: str, connected: bool) -> str:
     """연결 O: 맨 끝에 "상권 비교 결과도 함께 반영했어요." / 연결 X: 마지막 문단 앞에 기획서 기준 안내(연결을 권하는 말은 쓰지 않는다).
     이미 들어 있으면 다시 넣지 않는다."""
-    text = (opinion or "").strip()
+    text = dedupe_opinion_sentences(opinion)
     if not text:
         return text
     paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip()]

@@ -7,6 +7,7 @@ from app.infrastructure.llm import get_llm
 from app.schema.report_ai_schema import (Evidence, FinanceRaw, ItemKey, ItemReview, ReportAiLlmOutput,
     ReportAiResult, Suggestion)
 from app.util.report_paragraph_util import split_finance_paragraphs, split_report_paragraphs
+from app.util.report_plan_section_util import assign_items_by_section, header_context_by_item
 from app.util.report_specificity_util import is_specific
 from app.util.report_model_feedback_util import (build_final_opinion, build_item_gaps, build_item_strengths,
     build_item_summary, build_key_strengths, build_summary)
@@ -206,6 +207,11 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
         return plan_unavailable_result()
 
     preds = await asyncio.to_thread(predict_paragraphs, [para for _, _, para in paragraphs])
+    # 번호가 있는 장 제목("6. 위험 관리") 아래 문단·표 행은 그 장의 평가 항목으로 먼저 배정한다. 장 제목이 없거나 모호하면 모델 예측 그대로.
+    preds, overridden = assign_items_by_section(text, paragraphs, preds)
+    if overridden:
+        print(f"[report_ai] 장 제목 기준으로 문단 {overridden}개의 항목을 모델 예측 대신 배정함")
+    header_ctx = header_context_by_item(text)   # 문단 수에서 뺀 표 머리글 행 (항목 요소 확인의 문맥으로만 씀)
 
     # 모델 결과까지 합쳐 한 번 더 확인 (문단이 잡힌 항목 수)
     model_items = len({label for label, _ in preds if label in ITEM_KEY_ORDER})
@@ -230,7 +236,7 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
         score = specificity_to_score(count, len(specific))
         matched_texts = [m[1] for m in matched]
         # 표의 '평가 의견': 갖춘 요소·빠진 요소를 짚은 한 문장 (규칙)
-        item_summary = build_item_summary(key, ITEM_NAMES[key], matched_texts, len(specific))
+        item_summary = build_item_summary(key, ITEM_NAMES[key], matched_texts, len(specific), header_ctx.get(key))
 
         if matched:
             # 구체적인 문단이 있으면 그중에서, 없으면 전체에서 확률이 가장 높은 문단을 근거로 보여준다
@@ -246,8 +252,8 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
 
         # 잘된 점 / 보완할 점 (규칙으로 생성)
         strengths = build_item_strengths(key, matched_texts, [m[1] for m in specific],
-                                         best[1] if matched else None)
-        gaps = build_item_gaps(key, ITEM_NAMES[key], matched_texts, len(specific))
+                                         best[1] if matched else None, header_ctx.get(key))
+        gaps = build_item_gaps(key, ITEM_NAMES[key], matched_texts, len(specific), header_ctx.get(key))
 
         if score == 1:
             suggestions.append(Suggestion(priority="보통",
@@ -293,8 +299,9 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
     llm_output.final_opinion = build_final_opinion(llm_output.items, ITEM_NAMES, has_mismatch)
 
     # 문장 보강: 점수·검산은 그대로 두고 문장만 Gemini로 다시 쓴다 (실패하면 위 규칙 문장 그대로)
-    context = build_narrative_context(text, paragraphs, preds, llm_output, finance_checks, ITEM_NAMES)
-    apply_narrative(llm_output, await write_narrative_with_llm(context))
+    context = build_narrative_context(text, paragraphs, preds, llm_output, finance_checks, ITEM_NAMES, header_ctx)
+    applied = apply_narrative(llm_output, await write_narrative_with_llm(context))
+    print(f"[report_ai] 문장 보강: {'Gemini 문장 적용' if applied else '규칙 문장 사용 (Gemini 미사용·실패)'}")
 
     grades = build_grades(llm_output.items)
     total_score = calc_total_score(llm_output.items)
