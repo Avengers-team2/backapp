@@ -112,6 +112,17 @@ class UserSanctionRepository:
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
+    # 9-1. 가장 최근 유효 경고 (취소된 경고 제외, 회원용 정지 안내 팝업의 사유)
+    async def get_latest_active_warning(self, user_id: int) -> UserWarningRecord | None:
+        query = (
+            select(UserWarningRecord)
+                .where(UserWarningRecord.user_id == user_id, UserWarningRecord.warning_cancelled_at.is_(None))
+                .order_by(desc(UserWarningRecord.warning_id))
+                .limit(1)
+        )
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
     # 10. 회원 문의 목록 (최신순, 이의 신청 확인용)
     async def list_inquiries(self, user_id: int, limit: int = 20) -> list[Inquiry]:
         query = (
