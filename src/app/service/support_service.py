@@ -43,7 +43,7 @@ MID_WORDS: dict[str, list[str]] = {
     "한식": ["한식", "음식점"],
     "중식": ["중식"],
     "일식": ["일식"],
-    "양식": ["양식"],
+    "양식": ["양식당", "레스토랑"],
     "분식": ["분식"],
     "카페·디저트": ["카페", "커피", "디저트", "베이커리"],
     "주점": ["주점", "술집"],
@@ -52,19 +52,25 @@ MID_WORDS: dict[str, list[str]] = {
     "식료품": ["식료품", "식품", "농산물", "수산물", "정육"],
     "의류·잡화": ["패션", "의류", "잡화", "신발", "가방"],
     "뷰티·건강": ["뷰티", "화장품", "코스메틱", "약국"],
-    "생활·취미": ["문구", "서점", "완구", "꽃", "반려"],
+    "생활·취미": ["문구점", "문방구", "서점", "완구", "꽃", "반려"],
     "가전·디지털": ["가전", "전자제품"],
-    "가구·인테리어": ["가구", "인테리어"],
+    "가구·인테리어": ["가구점", "인테리어"],
     "자동차·운송": ["자동차", "자전거"],
     "미용": ["미용", "헤어", "네일", "뷰티"],
     "세탁": ["세탁"],
     "교육": ["학원", "교습"],
-    "운동·레저": ["운동", "헬스", "스포츠", "레저"],
+    "운동·레저": ["헬스장", "스포츠", "레저"],
     "오락": ["오락", "게임", "노래방"],
-    "의료": ["의료", "병원", "의원"],
+    "의료": ["병원", "의원"],
     "자동차": ["자동차", "정비"],
     "숙박": ["숙박", "관광", "게스트하우스"],
 }
+
+GENERIC_WORDS = {
+    "전문점", "서비스", "생활", "취미", "교육", "건강", "운동", "레저", "용품", "수리", "관리",
+    "양식", "문구", "디지털", "가구", "의료",
+}
+INDUSTRY_EXCLUDE_WORDS = ("수출", "해외", "농식품")
 
 SMALL_BIZ_WORDS = ["소상공인", "자영업", "골목", "상권", "전통시장", "상점가"]
 
@@ -279,11 +285,25 @@ def _to_birth(value) -> date | None:
         return None
 
 
+def _has_word(text: str, word: str) -> bool:
+    return re.search(rf"(?<![가-힣a-z0-9]){re.escape(word)}", text) is not None
+
+
+def _other_gu_only(row: dict, gu: str | None) -> bool:
+    if not gu or gu in row["title"]:
+        return False
+    return any(other != gu and other in row["title"] for other in SEOUL_GU)
+
+
 def _score(row: dict, status_words: list[str], specific_words: list[str], large_words: list[str]) -> tuple[int, bool]:
-    title = normalize(row["title"])
-    text = normalize(" ".join(filter(None, [row["title"], row["summary"]])))
+    title = row["title"].lower()
+    text = " ".join(filter(None, [row["title"], row["summary"]])).lower()
     conditions = normalize(" ".join(row["targets"] + row["career"]))
-    hit = any(w in text for w in specific_words) or any(w in title for w in large_words)
+    excluded = any(w in title for w in INDUSTRY_EXCLUDE_WORDS)
+    hit = not excluded and (
+        any(_has_word(text, w) for w in specific_words) or any(_has_word(title, w) for w in large_words)
+    )
+    text = normalize(text)
     score = 4 if hit else 0
     if any(w in text for w in SMALL_BIZ_WORDS):
         score += 2
@@ -390,7 +410,7 @@ class SupportService:
             for value in (mid, small)
             if value
             for w in value.replace("·", " ").split()
-            if len(w.strip()) >= 2
+            if len(w.strip()) >= 2 and normalize(w) not in GENERIC_WORDS
         ]
         specific_words += MID_WORDS.get(normalize(mid), [])
         large_words = LARGE_WORDS.get(large or "", [])
@@ -399,6 +419,8 @@ class SupportService:
 
         scored = []
         for r in rows:
+            if _other_gu_only(r, gu):
+                continue
             score, hit = _score(r, status_words, specific_words, large_words)
             local = _in_gu(r, gu)
             if hit or local:
