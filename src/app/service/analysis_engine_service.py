@@ -348,6 +348,8 @@ class ContextData:
     # 정보판용 원자료 행 (소분류 단위). 상권별 / 업종별로 묶어 둔다
     rows_by_area: dict[str, list[dict]] = field(default_factory=dict)
     rows_by_industry: dict[str, list[dict]] = field(default_factory=dict)
+    # (행정동 코드, 소분류 코드) -> 점포 수 합. 경쟁 환경 비교는 소분류 단위로 한다
+    dong_code_totals: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 def _weighted_mean(pairs: list[tuple[float | None, int]]) -> float | None:
@@ -405,7 +407,12 @@ def build_context(rows: list[dict], rights_rows: list[dict]) -> ContextData:
         row = dict(row, sales=(row.get("profile") or {}).get("매출"))  # 소분류 매출 (점포당 매출 계산용)
         rows_by_area.setdefault(row["trdar_cd"], []).append(row)
         rows_by_industry.setdefault(row["industry_code"], []).append(row)
-    return ContextData(by_area_group, dong_totals, rights, rows_by_area, rows_by_industry)
+    dong_code_totals: dict[tuple[str, str], int] = {}
+    for row in rows:
+        if row["dong_code"] is not None:
+            key = (row["dong_code"], row["industry_code"])
+            dong_code_totals[key] = dong_code_totals.get(key, 0) + row["store_count"]
+    return ContextData(by_area_group, dong_totals, rights, rows_by_area, rows_by_industry, dong_code_totals)
 
 
 @lru_cache(maxsize=1)
@@ -1333,9 +1340,13 @@ def budget_fit(context_data: ContextData | None, trdar: int, group: str, budget_
     return _item(name, score, basis)
 
 
-def competition(context_data: ContextData | None, trdar: int, group: str) -> dict:
-    """같은 행정동 같은 업종 묶음의 점포 수를 행정동끼리 비교한다. 점포가 적을수록 점수가 높다.
-    점수가 낮으면 주변에 비슷한 상권이 많다는 뜻이고, 매출 잠재력·시간대 점수를 깎는 데 쓴다."""
+COMP_RANK_WEIGHT = 0.3  # 경쟁 환경 점수에서 행정동 점포 수 순위가 차지하는 비중 (나머지는 점포당 유동인구)
+
+
+def competition(context_data: ContextData | None, trdar: int, group: str, industry: str | None = None) -> dict:
+    """같은 행정동 같은 소분류(industry)의 점포 수를 행정동끼리 비교한다. 점포가 적을수록 점수가 높다.
+    점수가 낮으면 주변에 비슷한 상권이 많다는 뜻이고, 매출 잠재력·시간대 점수를 깎는 데 쓴다.
+    industry 가 없으면 예전처럼 업종 묶음 단위로 센다."""
     name = "경쟁 환경"
     if context_data is None:
         return _item(name, None, None, UNAVAILABLE_REASON[name])
@@ -1343,7 +1354,10 @@ def competition(context_data: ContextData | None, trdar: int, group: str) -> dic
     if area is None or area.dong_code is None:
         return _item(name, None, None, "이 상권의 행정동 정보가 없어 점수를 내지 않았습니다.")
     dong = area.dong_code
-    counts = {dong_code: store_count for (dong_code, item_group), store_count in context_data.dong_store_totals.items() if item_group == group}
+    if industry is not None:
+        counts = {dong_code: store_count for (dong_code, item_code), store_count in context_data.dong_code_totals.items() if item_code == industry}
+    else:
+        counts = {dong_code: store_count for (dong_code, item_group), store_count in context_data.dong_store_totals.items() if item_group == group}
     if dong not in counts:
         return _item(name, None, None, "같은 행정동의 같은 업종 점포 수 데이터가 없습니다.")
     mine = counts[dong]
@@ -1358,19 +1372,37 @@ def competition(context_data: ContextData | None, trdar: int, group: str) -> dic
                  f"같은 업종이 있는 다른 행정동과 비교하면 점포가 적은 편입니다. "
                  f"경쟁 부담이 상대적으로 작아, 자리를 잡기 수월할 수 있습니다.")
     # 점포당 유동인구 가점: 같은 업종 묶음 상권 중 점포 한 곳이 맡는 유동인구가 많을수록 최대 COMP_TRAFFIC_BONUS_MAX 점
-    mine_tps = _traffic_per_store(area)
-    tps_all = {}
-    for (area_key, area_group), other in context_data.by_area_group.items():
-        if area_group == group:
-            value = _traffic_per_store(other)
+    if industry is not None:
+        # 소분류 기준: 같은 소분류 행만 골라 점포당 유동인구를 구한다
+        tps_all = {}
+        for row in context_data.rows_by_industry.get(industry, []):
+            value = _code_traffic_per_store(row)
             if value is not None:
-                tps_all[area_key] = value
+                tps_all[str(row["trdar_cd"])] = value
+        mine_tps = tps_all.get(str(trdar))
+    else:
+        mine_tps = _traffic_per_store(area)
+        tps_all = {}
+        for (area_key, area_group), other in context_data.by_area_group.items():
+            if area_group == group:
+                value = _traffic_per_store(other)
+                if value is not None:
+                    tps_all[area_key] = value
     if mine_tps is not None and str(trdar) in tps_all and len(tps_all) >= 2:
         traffic_score = _percentile_below(tps_all, str(trdar))
-        base = (base + traffic_score) / 2  # 행정동 순위 점수와 점포당 유동인구 점수를 같은 비중으로 평균
+        base = COMP_RANK_WEIGHT * base + (1 - COMP_RANK_WEIGHT) * traffic_score  # 행정동 순위 30%, 점포당 유동인구 70%
         basis += (f" 이 상권은 가게 한 곳당 유동인구가 같은 업종 상권의 {traffic_score:.0f}%보다 많아서, "
                   f"손님을 나눠 가져도 여유가 있는 편입니다.")
     return _item(name, base, basis)
+
+
+def _code_traffic_per_store(row: dict) -> float | None:
+    """소분류 행 한 줄의 점포 한 곳당 하루 유동인구 (새벽·오전·오후·저녁 합 ÷ 그 소분류 점포 수)"""
+    values = [row.get(key) for key in ("traffic_dawn", "traffic_morning", "traffic_afternoon", "traffic_evening")]
+    stores = row.get("store_count")
+    if any(value is None or value != value for value in values) or not stores:
+        return None
+    return sum(values) / stores
 
 
 def _traffic_per_store(area) -> float | None:
@@ -1409,7 +1441,7 @@ def evaluate_items(repo: PredictionRepository, trdar: int, industry: str, group:
     items = [
         sales_potential(repo, trdar, industry, cond, neighbor_avg, neighbor_basis),
         budget_fit(context_data, trdar, group, budget_max, store_size),
-        competition(context_data, trdar, group),
+        competition(context_data, trdar, group, industry),
         customer_fit(repo, trdar, industry, cond),
         time_fit(context_data, trdar, group, cond),
         stability(context_data, trdar, group),
