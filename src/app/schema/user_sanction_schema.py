@@ -38,6 +38,14 @@ class SanctionStateDTO(BaseModel):
     release_reason: str | None = None
 
 
+# 회원용 내 정지 상태 (게시판 글쓰기 버튼 누를 때 팝업용)
+class MySanctionDTO(BaseModel):
+    is_suspended: bool = False               # 지금 정지 중인지
+    is_permanent: bool = False               # 영구정지인지
+    suspended_until: datetime | None = None  # 기간 정지 종료 일시 (영구정지·정지 아님이면 None)
+    latest_reason: str | None = None         # 가장 최근 유효 경고 사유 (정지 중일 때만)
+
+
 # 경고 주기 결과
 class WarningResultDTO(BaseModel):
     warning_id: int

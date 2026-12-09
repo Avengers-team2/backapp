@@ -8,6 +8,7 @@ from app.schema.common_schema import PageResponseDTO
 from app.schema.user_sanction_schema import (
     SanctionStateDTO,
     WarningResultDTO,
+    MySanctionDTO,
     WarningItemDTO,
     SanctionUserListItemDTO,
     SanctionInquiryItemDTO,
@@ -174,6 +175,21 @@ class UserSanctionService:
                 )
                 for i in inquiries
             ]
+        )
+
+    # 회원용: 내 정지 상태 + 가장 최근 경고 사유 (정지 중이 아니면 기본값)
+    async def get_my_sanction(self, user_id: int) -> MySanctionDTO:
+        sanction = await self.repo.get_sanction(user_id)
+        now = datetime.now(KST)
+        if sanction is None or not is_suspended(sanction.sanction_is_permanent, sanction.sanction_suspended_until, now):
+            return MySanctionDTO()
+
+        latest = await self.repo.get_latest_active_warning(user_id)
+        return MySanctionDTO(
+            is_suspended=True,
+            is_permanent=sanction.sanction_is_permanent,
+            suspended_until=None if sanction.sanction_is_permanent else sanction.sanction_suspended_until,
+            latest_reason=latest.warning_reason if latest else None
         )
 
 
