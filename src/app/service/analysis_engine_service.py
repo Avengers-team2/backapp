@@ -22,6 +22,7 @@ import statistics
 import numpy as np
 import pandas as pd
 
+from app.util.history_growth_util import growth_ratio
 from app.util.industry_map_util import label_by_code
 from app.util.trdar_geo_util import get_trdar_center
 from app.util.trdar_util import load_trdar_list
@@ -1626,6 +1627,12 @@ def run_forecast(data: ForecastInput, cond: Condition, context_data=None, model=
     result = _response("정상", data.trdar_cd, group, labels, int(round(total)), neighbor_avg, count, score, items)
     own_actual = condition_actual(data.trdar_cd, industry, cond)
     result["기준_분기_실제_매출"] = int(round(own_actual)) if own_actual is not None else None
+    # 예측 합계: 과거 분기 증감 비율(past_quarters.json)을 기준 분기 실제 매출(선택 조건 기준)에 곱한다. 데이터가 없으면 모델 값을 쓴다
+    result["모델_예측_합계"] = result["예측_매출_합계"]
+    ratio = growth_ratio(data.trdar_cd, industry)
+    if own_actual is not None and ratio is not None:
+        result["예측_매출_합계"] = int(round(own_actual * ratio))
+        result["예측_방식"] = "과거 분기 증감 비율"
     from app.util.industry_map_util import label_by_code
     industry_label = label_by_code(industry) or industry
     result["예측_매출_설명"] = f"이 상권에서 사용자가 고른 업종({industry_label})이 다음 3개월에 벌 것으로 모델이 예측한 값 (선택 조건 기준)"
