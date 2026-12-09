@@ -20,6 +20,7 @@ class SupportProgramDTO(BaseModel):
     regions: list[str] = []
     detail_url: str | None = None
     matched: bool = False
+    match_reasons: list[str] = []
 
 
 class MyAnalysisOptionDTO(BaseModel):

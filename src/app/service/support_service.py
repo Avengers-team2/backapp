@@ -71,6 +71,8 @@ GENERIC_WORDS = {
     "양식", "문구", "디지털", "가구", "의료",
 }
 INDUSTRY_EXCLUDE_WORDS = ("수출", "해외", "농식품")
+MATCH_INDUSTRY = "업종 관련"
+MATCH_LOCAL = "우리 동네"
 
 SMALL_BIZ_WORDS = ["소상공인", "자영업", "골목", "상권", "전통시장", "상점가"]
 
@@ -351,6 +353,7 @@ def _to_dto(row: dict) -> SupportProgramDTO:
         regions=row["regions"],
         detail_url=row["detail_url"] or row["apply_url"],
         matched=row.get("_matched", False),
+        match_reasons=row.get("_reasons", []),
     )
 
 
@@ -424,7 +427,8 @@ class SupportService:
             score, hit = _score(r, status_words, specific_words, large_words)
             local = _in_gu(r, gu)
             if hit or local:
-                scored.append((r, score + (3 if local else 0)))
+                reasons = [label for label, ok in ((MATCH_INDUSTRY, hit), (MATCH_LOCAL, local)) if ok]
+                scored.append(({**r, "_reasons": reasons}, score + (3 if local else 0)))
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
         return [{**r, "_matched": True} for r, _ in scored]
 
