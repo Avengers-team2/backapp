@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel  # JS 카멜 -> Snake로 변경해서 받기
 
 from app.enum.subscription_enum import SubscriptionStatus
@@ -30,3 +30,9 @@ class SubscriptionResponseDTO(BaseModel):
     is_active: bool = False  # DB 컬럼 아님, service에서 계산 (지금 이용 가능한지)
 
     model_config = ConfigDict(from_attributes=True)
+
+
+# 구독 해지 요청 (POST /subscriptions/me/cancel) — 회원 탈퇴와 같은 본인 확인
+class SubscriptionCancelRequestDTO(BaseModel):
+    code: str | None = Field(default=None, min_length=6, max_length=6)  # 소셜 회원: 메일로 받은 인증번호
+    password: str | None = None                                        # 일반 회원: 비밀번호
