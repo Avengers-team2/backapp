@@ -1,9 +1,10 @@
 import asyncio
 import json
 import logging
+import re
 import tempfile
 import time
-from datetime import date
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from fastapi import Depends, HTTPException, status
 
 from app.infrastructure.external.public_data_api import CollectError, collect_all
 from app.repository.analysis_input_repository import AnalysisInputRepository, get_analysis_input_repository
+from app.repository.user_repository import UserRepository, get_user_repository
 from app.schema.support_schema import SupportProgramDTO
 from app.util.industry_map_util import label_by_code
 from app.util.support_util import normalize, to_category_group
@@ -71,6 +73,24 @@ class SearchScope(str, Enum):
     ALL = "all"
     TITLE = "title"
     ORGANIZATION = "organization"
+
+
+class BusinessStage(str, Enum):
+    ALL = "all"
+    PREPARING = "preparing"
+    OPERATING = "operating"
+
+
+YOUTH_MAX_AGE = 39
+MIDDLE_MIN_AGE = 40
+MIDDLE_WORDS = ["중장년", "신중년", "시니어"]
+AGE_PATTERN = re.compile(r"(\d{2})\s*세\s*(이상|이하|미만|초과)")
+
+PREPARING_WORDS = ["예비", "일반인", "대학생", "청소년"]
+OPERATING_WORDS = [
+    "소상공인", "중소기업", "소기업", "중기업", "일반기업", "창업벤처", "1인 창조기업",
+    "기창업", "자영업", "재창업", "재기", "년미만",
+]
 
 
 _rows: list[dict] = []
@@ -175,6 +195,22 @@ OTHER_REGIONS = [
 ]
 
 
+GU_BY_CODE: dict[str, str] = {
+    "11110": "종로구", "11140": "중구", "11170": "용산구", "11200": "성동구", "11215": "광진구",
+    "11230": "동대문구", "11260": "중랑구", "11290": "성북구", "11305": "강북구", "11320": "도봉구",
+    "11350": "노원구", "11380": "은평구", "11410": "서대문구", "11440": "마포구", "11470": "양천구",
+    "11500": "강서구", "11530": "구로구", "11545": "금천구", "11560": "영등포구", "11590": "동작구",
+    "11620": "관악구", "11650": "서초구", "11680": "강남구", "11710": "송파구", "11740": "강동구",
+}
+
+
+def _in_gu(row: dict, gu: str | None) -> bool:
+    if not gu:
+        return False
+    organization = row["organization"] or ""
+    return gu in row["title"] or gu in organization or (gu != "중구" and gu[:-1] in organization)
+
+
 def _in_seoul(row: dict) -> bool:
     title = row["title"]
     organization = row["organization"] or ""
@@ -185,6 +221,60 @@ def _in_seoul(row: dict) -> bool:
     if "서울" in row["regions"] or "서울" in title or "서울" in organization:
         return True
     return any(gu in title or (gu != "중구" and gu[:-1] in organization) for gu in SEOUL_GU)
+
+
+def _match_stage(row: dict, stage: BusinessStage) -> bool:
+    if stage == BusinessStage.ALL:
+        return True
+    text = normalize(" ".join([row["title"], *row["targets"], *row["career"]]))
+    preparing = any(normalize(w) in text for w in PREPARING_WORDS)
+    operating = any(normalize(w) in text for w in OPERATING_WORDS)
+    if not preparing and not operating:
+        return True
+    return preparing if stage == BusinessStage.PREPARING else operating
+
+
+def _age_range(row: dict) -> tuple[int, int]:
+    text = " ".join([row["title"], *row["targets"]])
+    youth = "청년" in text
+    middle = any(w in text for w in MIDDLE_WORDS)
+    low, high = 0, 200
+    if youth and not middle:
+        high = YOUTH_MAX_AGE
+    if middle and not youth:
+        low = MIDDLE_MIN_AGE
+    for number, kind in AGE_PATTERN.findall(text):
+        n = int(number)
+        if kind == "이상":
+            low = max(low, n)
+        elif kind == "초과":
+            low = max(low, n + 1)
+        elif kind == "이하":
+            high = min(high, n)
+        else:
+            high = min(high, n - 1)
+    return (low, high) if low <= high else (0, 200)
+
+
+def _match_age(row: dict, age: int | None) -> bool:
+    if age is None:
+        return True
+    low, high = _age_range(row)
+    return low <= age <= high
+
+
+def _to_birth(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) < 8:
+        return None
+    try:
+        return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+    except ValueError:
+        return None
 
 
 def _score(row: dict, status_words: list[str], specific_words: list[str], large_words: list[str]) -> tuple[int, bool]:
@@ -243,10 +333,24 @@ def _to_dto(row: dict) -> SupportProgramDTO:
 
 
 class SupportService:
-    def __init__(self, input_repo: AnalysisInputRepository):
+    def __init__(self, input_repo: AnalysisInputRepository, user_repo: UserRepository):
         self.input_repo = input_repo
+        self.user_repo = user_repo
 
-    async def search(self, keyword: str, scope: SearchScope, input_id: int | None, user_id: int | None) -> list[SupportProgramDTO]:
+    async def _age_of(self, user_id: int | None) -> int | None:
+        if user_id is None:
+            return None
+        user = await self.user_repo.find_user_by_id(user_id)
+        birth = _to_birth(user.user_birth) if user else None
+        if birth is None:
+            return None
+        today = date.today()
+        return today.year - birth.year - ((today.month, today.day) < (birth.month, birth.day))
+
+    async def search(
+            self, keyword: str, scope: SearchScope, input_id: int | None, user_id: int | None,
+            stage: BusinessStage = BusinessStage.ALL,
+    ) -> list[SupportProgramDTO]:
         try:
             rows = await load_programs()
         except CollectError as e:
@@ -254,7 +358,15 @@ class SupportService:
 
         today = date.today()
         word = normalize(keyword)
-        rows = [r for r in rows if (r["end_date"] is None or r["end_date"] >= today) and _match_keyword(r, word, scope) and _in_seoul(r)]
+        age = await self._age_of(user_id)
+        rows = [
+            r for r in rows
+            if (r["end_date"] is None or r["end_date"] >= today)
+            and _match_keyword(r, word, scope)
+            and _in_seoul(r)
+            and _match_stage(r, stage)
+            and _match_age(r, age)
+        ]
         rows.sort(key=_deadline_key)
 
         if input_id is not None:
@@ -281,12 +393,26 @@ class SupportService:
         specific_words += MID_WORDS.get(normalize(mid), [])
         large_words = LARGE_WORDS.get(large or "", [])
 
-        scored = [(r, *_score(r, status_words, specific_words, large_words)) for r in rows]
+        gu = await self._gu_of(analysis)
+
+        scored = []
+        for r in rows:
+            score, hit = _score(r, status_words, specific_words, large_words)
+            local = _in_gu(r, gu)
+            if hit or local:
+                scored.append((r, score + (3 if local else 0)))
         scored.sort(key=lambda item: (-item[1], _deadline_key(item[0])))
-        return [{**r, "_matched": True} for r, _, hit in scored if hit]
+        return [{**r, "_matched": True} for r, _ in scored]
+
+    async def _gu_of(self, analysis) -> str | None:
+        if not analysis.input_trdar_cd:
+            return None
+        dong_code = await self.input_repo.get_dong_code(str(analysis.input_trdar_cd))
+        return GU_BY_CODE.get(str(dong_code)[:5]) if dong_code else None
 
 
 def get_support_service(
-        input_repository: AnalysisInputRepository = Depends(get_analysis_input_repository)
+        input_repository: AnalysisInputRepository = Depends(get_analysis_input_repository),
+        user_repository: UserRepository = Depends(get_user_repository),
     ):
-    return SupportService(input_repository)
+    return SupportService(input_repository, user_repository)
