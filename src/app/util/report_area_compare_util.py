@@ -526,7 +526,7 @@ def build_area_suggestions(rows: list[dict], limit: int = 4, recalc: dict | None
                               "평균보다 높게 잡는 근거(좌석 수·회전율·객단가)를 적어 주세요.")
                 else:
                     action = r.get("fix") or "좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, 상권 평균보다 높게 잡은 이유를 적어 주세요."
-            elif r.get("key") == "citedStat":
+            elif r.get("key") == "citedStat" or (r.get("key") == "sameStoreCount" and "인용값 불일치" in gap):   # 인용값이 틀린 경우는 경쟁·개폐업 행 하나에 합쳐 있다
                 problem = f"{AREA_TAG}기획서가 인용한 상권 수치 갱신 필요 (기획서 {p} / 상권 {a})"
                 action = r.get("fix") or "인용한 상권 수치를 현재 값으로 고쳐 적어 주세요."
             else:

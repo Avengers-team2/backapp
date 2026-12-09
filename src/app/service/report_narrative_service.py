@@ -43,6 +43,7 @@ def build_narrative_context(
     llm_output: ReportAiLlmOutput,
     finance_checks: list[FinanceCheck],
     item_names: dict[str, str],
+    header_context: dict[str, list[str]] | None = None,
 ) -> str:
     head = re.sub(r"\[p\.\d+\]\s*", "", text)   # PDF 쪽 표시([p.1])는 빼고 앞부분만
     lines = ["<review>", "[문서 앞부분]", _cut(head, DOC_HEAD_LEN), ""]
@@ -53,7 +54,7 @@ def build_narrative_context(
         # 이 항목으로 분류된 문단: 구체적인 문단(숫자·근거가 있는 문단) 먼저, 그다음 확률이 높은 순서
         matched = [(page, para, prob) for (page, _, para), (label, prob) in zip(paragraphs, preds) if label == key]
         matched.sort(key=lambda m: (not is_specific(m[1]), -m[2]))
-        present, missing = check_elements(key, [m[1] for m in matched])
+        present, missing = check_elements(key, [m[1] for m in matched], (header_context or {}).get(key))
 
         lines.append(f"- 항목 key: {key} / 이름: {item_names.get(key, key)} / "
                      f"점수: {item_score(item.score)}점 / 등급: {score_to_grade(item.score)}")
@@ -90,6 +91,7 @@ def build_narrative_context(
 # - 실패하면(503·429·형식 오류 등) None → 규칙 문장을 그대로 쓴다 (재무 추출과 같은 방식)
 async def write_narrative_with_llm(context: str) -> ReportNarrative | None:
     if os.getenv("REVIEW_NARRATIVE", "llm") == "rule":
+        print("[문장 보강] REVIEW_NARRATIVE=rule 이라 Gemini를 부르지 않고 규칙 문장을 씀")
         return None
 
     try:
@@ -101,11 +103,24 @@ async def write_narrative_with_llm(context: str) -> ReportNarrative | None:
         ]
         narrative = await structured_llm.ainvoke(messages)
         if narrative is None:
-            raise ValueError("Gemini 문장 응답이 비어 있음")
+            # 구조화 출력 파싱 실패 시 LangChain 은 예외 대신 None 을 돌려주기도 한다
+            raise ValueError("Gemini 문장 응답이 비어 있음 (응답 형식 파싱 실패 가능)")
         return narrative
     except Exception as e:
-        print(f"[문장 보강] Gemini 실패, 규칙 문장을 그대로 씀: {type(e).__name__}: {e}")
+        print(f"[문장 보강] Gemini 실패({narrative_failure_kind(e)}), 규칙 문장을 그대로 씀: {type(e).__name__}: {str(e)[:300]}")
         return None
+
+
+def narrative_failure_kind(e: Exception) -> str:
+    """로그에 남길 실패 종류: 한도 초과(429) / 서버 혼잡(503) / 응답 형식 오류 / 그 밖."""
+    text = f"{type(e).__name__} {e}"
+    if re.search(r"429|RESOURCE_EXHAUSTED|quota|rate", text, re.I):
+        return "한도 초과 429"
+    if re.search(r"503|UNAVAILABLE|overloaded|high demand", text, re.I):
+        return "서버 혼잡 503"
+    if re.search(r"parse|validation|pydantic|json|비어 있음", text, re.I):
+        return "응답 형식 오류"
+    return "원인 미상"
 
 
 MAX_LIST = 3   # 잘된 점·보완할 점·핵심 강점 최대 개수

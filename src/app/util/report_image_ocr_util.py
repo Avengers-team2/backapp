@@ -17,6 +17,19 @@ def read_image_lines(path: str) -> list[str]:
     return ocr_image_lines(pil, False)
 
 
+# 글자는 그대로이고, 표의 첫 행(머리글 행)을 따로 기억해 두는 문자열.
+# 문단 분류가 "위험 | 가능성 | 영향 | 대비책" 같은 머리글 행을 문단으로 세지 않게 한다. (다른 문자열 연산을 거치면 일반 문자열이 되고, 그땐 머리글을 구분하지 않는다)
+class DocxText(str):
+    table_header_rows: frozenset[str] = frozenset()
+
+
+def _is_header_row(cells: list[str]) -> bool:
+    """표 첫 행이 머리글인지: 숫자가 없고 문장이 아닌 짧은 칸들로만 이뤄져 있다. (첫 행이 데이터인 표를 머리글로 오인하지 않기 위함)"""
+    joined = " ".join(cells)
+    return len(cells) >= 2 and not any(ch.isdigit() for ch in joined) and not joined.endswith(("다.", ".")) \
+        and all(len(c) <= 20 for c in cells)
+
+
 # DOCX의 문단과 표를 문서 순서대로 읽는다. 표는 행 하나를 한 줄로, 병합 셀 중복은 제거.
 def read_docx_with_tables(path: str) -> str:
     import docx
@@ -25,12 +38,13 @@ def read_docx_with_tables(path: str) -> str:
 
     document = docx.Document(path)
     parts = []
+    headers: set[str] = set()
     for child in document.element.body.iterchildren():
         tag = child.tag.split("}")[-1]
         if tag == "p":
             parts.append(Paragraph(child, document).text)
         elif tag == "tbl":
-            for row in Table(child, document).rows:
+            for r_idx, row in enumerate(Table(child, document).rows):
                 cells = []
                 for cell in row.cells:
                     t = " ".join(cell.text.split())
@@ -38,4 +52,8 @@ def read_docx_with_tables(path: str) -> str:
                         cells.append(t)
                 if cells:
                     parts.append(" ".join(cells))
-    return "\n\n".join(parts)
+                    if r_idx == 0 and _is_header_row(cells):
+                        headers.add(" ".join(cells))
+    result = DocxText("\n\n".join(parts))
+    result.table_header_rows = frozenset(headers)
+    return result

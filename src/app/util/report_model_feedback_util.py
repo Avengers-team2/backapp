@@ -49,9 +49,9 @@ ITEM_CHECKLIST = {
 SNIPPET_LEN = 60   # 잘된 점에 인용할 문장 길이
 
 
-def check_elements(item_key: str, texts: list[str]) -> tuple[list[str], list[str]]:
-    # 1) 해당 항목 문단을 하나로 합친다
-    joined = " ".join(texts)
+def check_elements(item_key: str, texts: list[str], context_texts: list[str] | None = None) -> tuple[list[str], list[str]]:
+    # 1) 해당 항목 문단을 하나로 합친다 (context_texts: 문단 수에는 안 세지만 그 항목의 표 제목 구실을 하는 머리글 행)
+    joined = " ".join([*texts, *(context_texts or [])])
     present, missing = [], []
     # 2) 요소마다 키워드가 있는지 본다
     for name, pattern in ITEM_CHECKLIST.get(item_key, []):
@@ -83,7 +83,7 @@ def _numeric_snippet(text: str) -> str | None:
 
 
 def build_item_strengths(item_key: str, matched_texts: list[str], specific_texts: list[str],
-                         evidence_text: str | None = None) -> list[str]:
+                         evidence_text: str | None = None, context_texts: list[str] | None = None) -> list[str]:
     # 1) 구체적 문단을 최대 2개 인용 (원문 근거로 이미 보여준 문단은 빼고).
     #    "수치 근거가 있습니다"는 인용 문장에 숫자 + 단위가 실제로 있을 때만 쓴다.
     others = [t for t in specific_texts if t != evidence_text]
@@ -95,13 +95,14 @@ def build_item_strengths(item_key: str, matched_texts: list[str], specific_texts
         if len(strengths) >= 2:
             break
     # 2) 체크리스트에서 갖춘 요소
-    present, _ = check_elements(item_key, matched_texts)
+    present, _ = check_elements(item_key, matched_texts, context_texts)
     if present:
         strengths.append(f"다루고 있는 내용: {', '.join(present)}")
     return strengths
 
 
-def build_item_gaps(item_key: str, item_name: str, matched_texts: list[str], specific_count: int) -> list[str]:
+def build_item_gaps(item_key: str, item_name: str, matched_texts: list[str], specific_count: int,
+                    context_texts: list[str] | None = None) -> list[str]:
     # 1) 관련 문단이 없으면 항목 전체 누락
     if not matched_texts:
         return [f"{item_name} 관련 내용을 찾지 못함"]
@@ -113,7 +114,7 @@ def build_item_gaps(item_key: str, item_name: str, matched_texts: list[str], spe
     if len(matched_texts) == 1:
         gaps.append("관련 내용이 한 문단뿐이라 조금 더 자세히 쓰면 좋습니다")
     # 4) 체크리스트에서 빠진 요소
-    _, missing = check_elements(item_key, matched_texts)
+    _, missing = check_elements(item_key, matched_texts, context_texts)
     for name in missing:
         gaps.append(f"{name}에 대한 내용이 보이지 않습니다")
     return gaps
@@ -141,12 +142,13 @@ def _names(names: list[str]) -> str:
     return "·".join(ELEMENT_SHORT_NAMES.get(n, n) for n in names)   # 항목당 요소가 최대 4개라 자르지 않는다
 
 
-def build_item_summary(item_key: str, item_name: str, matched_texts: list[str], specific_count: int) -> str:
+def build_item_summary(item_key: str, item_name: str, matched_texts: list[str], specific_count: int,
+                       context_texts: list[str] | None = None) -> str:
     """2번 표의 '평가 의견'. 갖춘 요소를 앞에, 빠진 요소·수치 부족을 뒤에 한 번만 쓴 한 문장 (규칙, 같은 입력이면 같은 문장)."""
     # 1) 관련 문단이 없으면 항목 전체 누락
     if not matched_texts:
         return "관련 내용을 찾지 못했습니다."
-    present, missing = check_elements(item_key, matched_texts)
+    present, missing = check_elements(item_key, matched_texts, context_texts)
     no_number = specific_count == 0
     # 2) 문단은 있는데 체크리스트 요소를 하나도 못 찾은 경우
     if not present:
@@ -173,14 +175,20 @@ def build_key_strengths(items, item_names: dict, specific_counts: dict) -> list[
 
 
 def short_problem(problem: str, limit: int = 24) -> str:
-    """개요에 인용하는 문제 문구를 짧게: 괄호 속 원문·"[상권]" 태그·끝의 "오류"를 떼고, 길면 단어 경계에서 자른다.
+    """개요에 인용하는 문제 문구를 짧게: 괄호 속 원문·"[상권]" 태그·끝의 "오류"를 떼고, 길면 글자 수가 아니라 구(句) 단위로 줄인다.
+    - "항목 이름: 설명" 모양이면 항목 이름만 ("위험 관리: 관련 내용이 한 문단뿐이라 …" → "위험 관리")
+    - 아니면 쉼표·가운뎃점·"및" 같은 구 경계에서 자르고, 경계가 없으면 문구 전체를 그대로 둔다
     예: "창업 비용 합계 수치 오류 (원문: 10,500만 원)" → "창업 비용 합계 수치" """
     text = re.sub(r"^\[[^\]]+\]\s*", "", problem or "")
     text = re.sub(r"\s*[(（].*$", "", text).strip()
     text = re.sub(r"\s*오류$", "", text).strip()
     if len(text) > limit:
-        cut = text.rfind(" ", 0, limit + 1)
-        text = text[:cut if cut > 8 else limit].rstrip(" ,·")
+        head, sep, _ = text.partition(":")
+        if sep and 2 <= len(head.strip()) <= limit:
+            return head.strip()
+        for m in reversed(list(re.finditer(r"\s*(?:[,·/]|\s및\s)\s*", text[:limit + 1]))):
+            if m.start() >= 8:
+                return text[:m.start()].rstrip(" ,·")
     return text or problem
 
 

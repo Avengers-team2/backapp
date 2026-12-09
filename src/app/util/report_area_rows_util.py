@@ -77,17 +77,36 @@ def _closed_days(text: str) -> tuple[set[str], str, str | None] | None:
     return None
 
 
+_PEOPLE = r"(?:하루\s*|1일\s*|일\s*)?(?:평균\s*)?(\d[\d,]*)\s*명"
+_WEEKEND_DAYS = r"\(\s*토\s*[·ㆍ,/~\-]?\s*일\s*\)"
+
+
+def _weekday_weekend_people(body: str) -> tuple[int, float, float] | None:
+    """(평일 일수, 평일 하루 인원, 주말 하루 인원). 두 가지 표기를 읽는다.
+    ① "평일(화~금) 130명, 주말(토·일) 160명"   ② "평일 하루 85명(화~금)과 주말 하루 130명(토 · 일)" """
+    day = f"[{WEEKDAYS}]"
+    forms = [
+        (rf"(?:평일|주중)\s*\(\s*({day})\s*[~\-–]\s*({day})\s*\)\s*{_PEOPLE}", rf"주말\s*\(\s*토\s*[·ㆍ,/~\-]?\s*일\s*\)\s*{_PEOPLE}"),
+        (rf"(?:평일|주중)\s*{_PEOPLE}\s*\(\s*({day})\s*[~\-–]\s*({day})\s*\)", rf"주말\s*{_PEOPLE}\s*{_WEEKEND_DAYS}"),
+    ]
+    for n, (wd_re, we_re) in enumerate(forms):
+        wd, we = re.search(wd_re, body), re.search(we_re, body)
+        if not (wd and we):
+            continue
+        first, last, people = (wd.group(1), wd.group(2), wd.group(3)) if n == 0 else (wd.group(2), wd.group(3), wd.group(1))
+        days = WEEKDAYS.index(last) - WEEKDAYS.index(first) + 1
+        if days > 0:
+            return days, float(people.replace(",", "")), float(we.group(1).replace(",", ""))
+    return None
+
+
 def _plan_weekend_share(text: str) -> tuple[float, str, str | None] | None:
     """3-2 '평일(화~금) 130명, 주말(토·일) 160명' → 주말 방문객 비중 = 주말 일수×주말 인원 ÷ (평일 일수×평일 인원 + 주말 일수×주말 인원)."""
     secs = find_sections(text, r"매출|방문객|수요")
     for body, sec in [(sc["body"], sc["num"]) for sc in secs] + [(text, None)]:
-        wd = re.search(rf"(?:평일|주중)\s*\(\s*([{WEEKDAYS}])\s*[~\-–]\s*([{WEEKDAYS}])\s*\)\s*(?:평균\s*)?(\d[\d,]*)\s*명", body)
-        we = re.search(r"주말\s*\(\s*토\s*[·ㆍ,/~\-]?\s*일\s*\)\s*(?:평균\s*)?(\d[\d,]*)\s*명", body)
-        if wd and we:
-            days = WEEKDAYS.index(wd.group(2)) - WEEKDAYS.index(wd.group(1)) + 1
-            if days <= 0:
-                continue
-            w_people, e_people = float(wd.group(3).replace(",", "")), float(we.group(1).replace(",", ""))
+        got = _weekday_weekend_people(body)
+        if got:
+            days, w_people, e_people = got
             weekend, weekday = 2 * e_people, days * w_people
             share = weekend / (weekday + weekend)
             formula = f"(2일×{e_people:,.0f}명) ÷ ({days}일×{w_people:,.0f}명 + 2일×{e_people:,.0f}명) = {_pct(share)}"
@@ -271,7 +290,7 @@ def load_cfg(key: str):
 
 
 def _competition_rows(text: str, stat: AreaStat) -> list[dict]:
-    """경쟁·개폐업 행(sameStoreCount) + 기획서가 StartFit 수치를 잘못 인용했을 때 따로 보이는 '인용값 갱신' 행(citedStat)."""
+    """경쟁·개폐업 행(sameStoreCount). 기획서가 StartFit 수치를 잘못 인용했으면 같은 행의 판정(보완)·수정 방법에 함께 담는다."""
     close_rate, open_rate = M.rate(stat.close_count, stat.store_count), M.rate(stat.open_count, stat.store_count)
     actual = {"점포 수": stat.store_count, "프랜차이즈": stat.franchise_count, "개업": stat.open_count, "폐업": stat.close_count}
     parts = [f"점포 {stat.store_count:,.0f}곳"]
@@ -308,10 +327,7 @@ def _competition_rows(text: str, stat: AreaStat) -> list[dict]:
                      plan_value=plan_value, plan_section=cite_sec, plan_quote=cite_line, formula=formula,
                      gap_text=("인용값 불일치 " + str(len(wrong)) + "건") if wrong else ("인용값 일치" if cited else None),
                      fix=" ".join(fixes) or None, analysis_number=stat.store_count, unit="곳", flags=flags))
-    if wrong:
-        rows.append(_row("citedStat", "StartFit 인용값", analysis_value, "보완", plan_value=plan_value, plan_section=cite_sec,
-                         plan_quote=cite_line, gap_text="인용값 갱신 필요", fix="기획서 인용값 갱신 필요: " + ", ".join(wrong) + "."))
-    return rows
+    return rows   # 인용값이 틀린 경우도 이 행 하나에 합쳐 보여 준다 (별도 'StartFit 인용값' 행은 같은 값을 반복하므로 두지 않는다)
 
 
 # ── 재산정 ──

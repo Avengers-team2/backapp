@@ -114,3 +114,25 @@ def label_by_code(code: str) -> str | None:
         if c == code:
             return " > ".join(p for p in (large, mid, small) if p)
     return None
+
+
+# 화면(상권 분석 업종 선택)에서 쓰는 업종 이름. ML 이름표의 "커피-음료" 같은 이름 대신 사용자가 고른 이름으로 보여 줄 때 쓴다.
+#  DB 에는 소분류 코드만 저장돼 있어서, 코드 하나에 소분류가 여러 개면(예: 커피 전문점 · 차 · 음료 전문점) 화면 목록에서 가장 앞에 있는 이름을 대표로 둔다.
+SCREEN_NAME_OVERRIDE: dict[str, str] = {
+    "CS100010": "커피 전문점",   # ML 이름 "커피-음료". 화면 목록: 카페 · 디저트 > 커피 전문점 / 차 · 음료 전문점
+}
+
+
+def screen_name_by_code(code: str | None) -> str | None:
+    """모델 업종 코드 -> 화면용 업종 이름 (예: CS100010 -> '커피 전문점', CS100008 -> '분식'). 없으면 None.
+    규칙: 대표 이름 표(SCREEN_NAME_OVERRIDE) → 분류표에 소분류 이름이 하나로 정해져 있으면 그 이름 → 중분류 이름."""
+    if not code:
+        return None
+    if code in SCREEN_NAME_OVERRIDE:
+        return SCREEN_NAME_OVERRIDE[code]
+    keys = [k for k, c in _MAP.items() if c == code]
+    smalls = {k[2] for k in keys if k[2]}
+    if len(smalls) == 1:
+        return next(iter(smalls))
+    mids = [k[1] for k in keys]
+    return mids[0] if mids else None

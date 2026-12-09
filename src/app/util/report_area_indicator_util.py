@@ -75,9 +75,9 @@ def _predicted_sales(analysis) -> dict | None:
     sales = getattr(analysis, "analysis_predicted_sales", None)
     if sales is None:
         return None
-    quarter = getattr(analysis, "analysis_predict_quarter", None)
-    return {"key": "predictedSales", "label": "예상 월매출", "value": f"{int(sales):,}원",
-            "note": f"{quarter} 예측" if quarter else "예측 매출"}
+    monthly = round(int(sales) / 3)   # 분기 합산 → 월 평균
+    return {"key": "predictedSales", "label": "예상 월매출", "value": f"{monthly:,}원",
+            "note": None}
 
 
 def build_key_indicators(analysis) -> list[dict]:

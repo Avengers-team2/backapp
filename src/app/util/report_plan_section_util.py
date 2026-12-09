@@ -82,3 +82,110 @@ def sections_text(sections: list[dict]) -> str:
 def sections_label(sections: list[dict]) -> str | None:
     nums = list(dict.fromkeys(s["num"] for s in sections))
     return ", ".join(nums) if nums else None
+
+
+# ─────────────────────────────────────────
+# 장 제목 → 평가 항목 배정 (문단 분류 모델 모드)
+#  번호가 있는 장 제목("6. 위험 관리") 아래의 문단·표 행은 그 장의 평가 항목으로 먼저 배정한다.
+#  장 제목이 없거나(양식 없는 기획서) 어느 항목에도 안 맞거나 둘 이상에 맞으면(모호) 모델 예측을 그대로 쓴다.
+#  매핑은 data/report_ai/section_item_map.json (코드에는 특정 양식·제목을 두지 않는다)
+# ─────────────────────────────────────────
+ITEM_MAP_PATH = Path(__file__).resolve().parent.parent / "data" / "report_ai" / "section_item_map.json"
+# 번호 뒤에 공백이 있는 제목만 ("1.5배 증가" 같은 숫자 줄은 제목이 아니다)
+NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:-\d+)*)[.)]\s+(\S.{0,38})$")
+OVERRIDE_PROB = 0.5   # 모델과 다른 항목으로 배정한 문단의 확률 값 (근거 문단 고를 때 모델이 확신한 문단보다 앞서지 않게)
+
+
+@lru_cache(maxsize=1)
+def load_item_map() -> dict[str, list[str]]:
+    try:
+        data = json.loads(ITEM_MAP_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, list) and not k.startswith("_")}
+
+
+def parse_numbered_heading(line: str) -> tuple[str, str] | None:
+    """"6. 위험 관리" → ("6", "위험 관리"). 문장(…다.)이거나 번호 제목이 아니면 None."""
+    line = (line or "").strip()
+    m = NUMBERED_HEADING_RE.match(line)
+    if not m or line.endswith(("다.", "다", ".")):
+        return None
+    return m.group(1), m.group(2).strip()
+
+
+def item_for_title(title: str) -> str | None:
+    """장 제목 → 평가 항목 key. 어느 항목에도 안 맞거나 둘 이상에 맞으면 None."""
+    hits = [key for key, patterns in load_item_map().items() if any(re.search(p, title) for p in patterns)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def next_chapter_state(parsed: tuple[str, str] | None, last_top: int) -> int | None:
+    """번호 제목이 장 구조에 맞는 제목인지 확인하고, 맞으면 새 '현재 장 번호'를 돌려준다 (아니면 None).
+    최상위 번호는 앞서 나온 장보다 커야 하고("4." 뒤의 "1. 인스타그램 홍보" 같은 목록 번호는 제목이 아니다), 하위 번호("6-1")는 현재 장의 것이어야 한다."""
+    if not parsed:
+        return None
+    parts = parsed[0].split("-")
+    top = int(parts[0])
+    if len(parts) == 1:
+        return top if top > last_top else None
+    return last_top if top == last_top else None
+
+
+def chapter_titles(text: str) -> dict[str, str]:
+    """기획서 글에서 최상위 장 번호 → 제목 ("6" → "위험 관리"). 장 구조에 맞는 제목만 본다."""
+    chapters: dict[str, str] = {}
+    last_top = -1
+    for line in (text or "").replace("\r\n", "\n").split("\n"):
+        parsed = parse_numbered_heading(line)
+        state = next_chapter_state(parsed, last_top)
+        if state is not None and "-" not in parsed[0]:
+            chapters[parsed[0]] = parsed[1]
+            last_top = state
+    return chapters
+
+
+def is_chapter_form(text: str) -> bool:
+    """장 제목으로 평가 항목을 정할 수 있는 양식인지: 매핑되는 최상위 장 제목이 둘 이상.
+    아니면(양식 없는 자유 형식) 문단 분류는 지금처럼 모델 예측만 쓰고 번호 줄도 문단으로 둔다."""
+    return sum(1 for title in chapter_titles(text).values() if item_for_title(title)) >= 2
+
+
+def items_for_sections(text: str, sections: list[str]) -> list[str | None]:
+    """문단 앞 제목 줄(section) 목록 → 평가 항목 key (장 제목이 없거나 매핑이 없거나 모호하면 None).
+    section 은 문단 바로 앞에 나온 번호 제목 줄 ("6. 위험 관리" 또는 "6-1. …")."""
+    chapters = chapter_titles(text)
+    out: list[str | None] = []
+    for section in sections:
+        parsed = parse_numbered_heading(section)
+        top = parsed[0].split("-")[0] if parsed else None
+        # 최상위 제목은 장 구조의 제목과 같아야 한다 (장 안의 "1. …" 목록 번호가 1장으로 오인되지 않게)
+        title = chapters.get(top) if parsed and ("-" in parsed[0] or chapters.get(top) == parsed[1]) else None
+        out.append(item_for_title(title) if title else None)
+    return out
+
+
+def assign_items_by_section(text: str, paragraphs: list[tuple[int | None, str, str]],
+                            preds: list[tuple[str, float]]) -> tuple[list[tuple[str, float]], int]:
+    """모델 예측(preds)을 장 제목 기준으로 바로잡는다. (바뀐 예측 목록, 바뀐 문단 수)"""
+    items = items_for_sections(text, [section for _, section, _ in paragraphs])
+    fixed, changed = [], 0
+    for item, (label, prob) in zip(items, preds):
+        if item and item != label:
+            fixed.append((item, min(prob, OVERRIDE_PROB)))
+            changed += 1
+        else:
+            fixed.append((label, prob))
+    return fixed, changed
+
+
+def header_context_by_item(text: str) -> dict[str, list[str]]:
+    """문단 수에서 뺀 표 머리글 행을 항목별로 모은다 {항목 key: [머리글 행]}. 항목의 요소 확인(문맥)에만 쓴다."""
+    from app.util.report_paragraph_util import split_header_rows
+
+    rows = split_header_rows(text, getattr(text, "table_header_rows", frozenset()))
+    context: dict[str, list[str]] = {}
+    for (_, row), item in zip(rows, items_for_sections(text, [section for section, _ in rows])):
+        if item:
+            context.setdefault(item, []).append(row)
+    return context

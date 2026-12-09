@@ -29,7 +29,7 @@ from app.schema.report_ai_schema import Suggestion
 from app.util.report_area_compare_util import build_area_suggestions, format_quarter
 from app.util.report_area_rows_util import assemble_comparison, build_area_detail
 from app.util.report_final_opinion_util import add_area_scope_to_opinion
-from app.util.report_analysis_util import analysis_summary, industry_name
+from app.util.report_analysis_util import analysis_summary, screen_industry_name
 from app.util.report_area_source_util import check_comparable
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
@@ -189,7 +189,7 @@ class ReportJobService:
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry=screen_industry_name(inp.input_industry_small),
             analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=force,
@@ -378,28 +378,30 @@ async def build_area_comparison(db, job: ReportJob, text: str, finance=None) -> 
             analysis_gu=area["gu"] if area else "",
             analysis_dong=area["dong"] if area else "",
             analysis_place=area["name"] if area else "",
-            analysis_industry=industry_name(inp.input_industry_small),
+            analysis_industry=screen_industry_name(inp.input_industry_small),
             analysis_industry_code=inp.input_industry_small,   # DB 에는 업종 코드가 그대로 저장돼 있다
             file_name=job.report_job_file_name,
             force=True,   # 막지 않고 일치 여부 플래그만 받는다
         )
 
-        def required_row(key: str, label: str, analysis_value: str, note: str | None, plan_value: str, mismatch: bool):
+        def required_row(key: str, label: str, analysis_value: str, note: str | None, plan_value: str, mismatch: bool,
+                         plan_note: str | None = None):
             return AreaCompareRow(
                 group="required", key=key, label=label,
                 analysis_value=analysis_value, analysis_note=note,
-                plan_value=plan_value or None,
+                plan_value=plan_value or None, plan_note=plan_note or None,
                 result="MISSING" if not plan_value else ("DIFF" if mismatch else "MATCH"),
             )
 
         rows = [
             required_row("region", "지역", _region_label(inp.input_trdar_cd),
-                         area["name"] if area else None, judgment.plan_region, judgment.region_mismatch),
-            required_row("industry", "업종", industry_name(inp.input_industry_small), None,
+                         area["name"] if area else None, judgment.plan_region, judgment.region_mismatch,
+                         plan_note=judgment.region_note),
+            required_row("industry", "업종", screen_industry_name(inp.input_industry_small), None,
                          judgment.plan_industry, judgment.industry_mismatch),
         ]
 
-        built = build_area_detail(text, analysis, area["name"] if area else None, industry_name(inp.input_industry_small), finance)
+        built = build_area_detail(text, analysis, area["name"] if area else None, screen_industry_name(inp.input_industry_small), finance)
         if built["reason"]:
             # 필수 필드가 없으면 상권 기반 보고서(B)를 만들지 않고 미연결(A) 양식으로 둔다
             print(f"[REPORT_AREA] 상권 비교 생략(A 양식으로 폴백): {built['reason']}")
