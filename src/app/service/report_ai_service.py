@@ -10,7 +10,7 @@ from app.util.report_paragraph_util import split_report_paragraphs
 from app.util.report_specificity_util import is_specific
 from app.util.report_model_feedback_util import (build_final_opinion, build_item_gaps, build_item_strengths,
     build_item_summary, build_key_strengths, build_summary)
-from app.util.report_finance_extract_util import extract_finance
+from app.util.report_finance_extract_util import extract_finance, sanitize_finance
 from app.service.report_narrative_service import apply_narrative, build_narrative_context, write_narrative_with_llm
 from app.util.report_finance_util import (build_finance_checks, build_finance_suggestions, build_grades,
     calc_total_score, cap_profit_score, total_to_grade, PROFIT_ITEM_KEY, PROFIT_MAX_SCORE_WHEN_MISMATCH)
@@ -70,6 +70,7 @@ async def analyze_report(text: str) -> ReportAiResult:
     for item, key in zip(llm_output.items, ITEM_KEY_ORDER):
         item.item_key = key
 
+    llm_output.finance = sanitize_finance(llm_output.finance, text)   # 합계·결과 행 제외, 영업일 수는 원문으로 다시 확인
     finance_checks = build_finance_checks(llm_output.finance)
 
     # 재무 수치가 틀린 기획서는 수익성 항목을 최대 "보통"으로 (등급·종합 점수 계산 전에)
@@ -319,7 +320,7 @@ async def extract_finance_for_model(text: str, paragraphs: list[tuple[int | None
         # 응답은 왔지만 숫자가 하나도 없으면(모든 칸이 null·빈 목록) 실패로 보고 규칙 추출로 넘어간다
         if not any(value not in (None, []) for value in finance.model_dump().values()):
             raise ValueError("Gemini 재무 응답에 숫자가 하나도 없음")
-        return finance, "Gemini 추출"
+        return sanitize_finance(finance, text), "Gemini 추출"   # 합계·결과 행 제외, 영업일 수는 원문으로 다시 확인
     except Exception as e:
         print(f"[재무 추출] Gemini 실패, 규칙 추출로 대신함: {type(e).__name__}: {e}")
         return extract_finance([(section, para) for _, section, para in paragraphs]), "규칙 추출 (Gemini 응답 실패)"

@@ -111,6 +111,10 @@ STYLES = {
     "bar_value": ParagraphStyle("bar_value", fontName=FONT_BOLD, fontSize=8.5, leading=12, alignment=TA_RIGHT),
     "focus_name": ParagraphStyle("focus_name", fontName=FONT_BOLD, fontSize=9.5, leading=14, textColor=NAVY),
     "focus_reason": ParagraphStyle("focus_reason", fontName=FONT, fontSize=8.5, leading=13, textColor=TEXT),
+    "scope": ParagraphStyle("scope", fontName=FONT_BOLD, fontSize=8.5, leading=12, textColor=colors.white),
+    "tag_small": ParagraphStyle("tag_small", fontName=FONT_BOLD, fontSize=7.5, leading=10, textColor=GRAY, alignment=TA_CENTER),
+    "opinion": ParagraphStyle("opinion", fontName=FONT, fontSize=9.5, leading=16, textColor=TEXT, alignment=TA_LEFT, spaceAfter=7),
+    "lead": ParagraphStyle("lead", fontName=FONT_BOLD, fontSize=9.5, leading=15, textColor=NAVY),
     "focus_no": ParagraphStyle("focus_no", fontName=FONT_BOLD, fontSize=12, leading=16, textColor=ORANGE, alignment=TA_CENTER),
 }
 
@@ -178,8 +182,9 @@ def _priority_badge(priority, width):
 
 
 # 적합성 배지: 적합(민트) / 검토 필요(주황) / 확인 불가(회색), 연한 배경 + 진한 글자
-def _fit_badge(fit, width):
-    fg, bg, label = FIT_STYLE.get(fit, FIT_STYLE["UNKNOWN"])
+def _fit_badge(fit, width, label=None):
+    fg, bg, default_label = FIT_STYLE.get(fit, FIT_STYLE["UNKNOWN"])
+    label = label or default_label
     style = ParagraphStyle(f"fit_{fit}", fontName=FONT_BOLD, fontSize=8.5, leading=12, textColor=colors.HexColor(fg), alignment=TA_CENTER)
     badge = Table([[Paragraph(label, style)]], colWidths=[width])
     badge.setStyle(TableStyle([
@@ -196,7 +201,7 @@ def _fit_badge(fit, width):
 
 
 # 섹션 제목: 왼쪽 민트 막대 + 제목. 다음 내용과 쪽이 갈리지 않게 붙인다.
-def _section(title: str) -> list:
+def _section(title: str, with_break: bool = True) -> list:
     t = Table([["", _p(title, "h2")]], colWidths=[1.8 * mm, CONTENT_W - 1.8 * mm])
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (0, 0), MINT),
@@ -205,7 +210,9 @@ def _section(title: str) -> list:
         ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
-    return [CondPageBreak(40 * mm), Spacer(1, 6 * mm), t]   # 남은 자리가 좁으면 제목만 쪽 아래에 남지 않게 새 쪽으로
+    head = [Spacer(1, 6 * mm), t]
+    # 남은 자리가 좁으면 제목만 쪽 아래에 남지 않게 새 쪽으로 (with_break=False 는 KeepTogether 안에서 제목과 내용을 묶을 때)
+    return ([CondPageBreak(40 * mm)] if with_break else []) + head
 
 
 # 카드: 연한 배경 + 둥근 모서리 + 얇은 테두리 (bar 를 주면 왼쪽에 색 막대)
@@ -224,6 +231,48 @@ def _card(content: list, bg=GRAY_LIGHT, border=LINE, bar=None, width=CONTENT_W):
         style.append(("LINEBEFORE", (0, 0), (0, -1), 3, bar))
     card.setStyle(TableStyle(style))
     return card
+
+
+# 상권 연결 여부 배지 (첫 화면): 연결 O 는 초록, 연결 X 는 회색
+def _scope_badge(text: str, connected: bool):
+    color = MINT if connected else colors.HexColor("#8A94A6")
+    width = pdfmetrics.stringWidth(_nfc(text), FONT_BOLD, 8.5) + 20
+    badge = Table([[Paragraph(escape(_nfc(text)), STYLES["scope"])]], colWidths=[min(width, CONTENT_W)])
+    badge.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), color),
+        ("ROUNDEDCORNERS", [8, 8, 8, 8]),
+        ("LEFTPADDING", (0, 0), (-1, -1), 10), ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    badge.hAlign = "LEFT"
+    return badge
+
+
+# 작은 태그 글자 ([상권] [재무])를 앞에 붙인 문단. 본문 속 금액은 _ph 와 같이 강조한다
+def _tagged(tag: str | None, text: str, style="cell_bold", tag_color: str = NUMBER_COLOR):
+    safe = escape(_nfc(text))
+    marked = NUMBER_PATTERN.sub(lambda m: f'<font name="{FONT_BOLD}" color="{NUMBER_COLOR}">{m.group(0)}</font>', safe)
+    head = f'<font name="{FONT_BOLD}" color="{tag_color}">[{escape(tag)}]</font> ' if tag else ""
+    return Paragraph(head + marked.replace("\n", "<br/>"), STYLES[style])
+
+
+def _sentences(text: str) -> list[str]:
+    """문단을 문장 단위로 나눈다 (개요처럼 길게 이어진 글을 짧게 끊어 보여 주려고)."""
+    parts = re.split(r"(?<=[.!?])\s+(?=[^\s])", _nfc(text).strip())
+    return [p for p in parts if p.strip()]
+
+
+# 검산식에 항목이 3개를 넘으면 "a + b + c 외 N개 항목 = 합계"로 줄인다 (세로로 깨지는 것 방지)
+def _short_formula(formula: str | None) -> str:
+    if not formula:
+        return "-"
+    if " = " not in formula or " + " not in formula.rsplit(" = ", 1)[0]:
+        return formula
+    left, right = formula.rsplit(" = ", 1)
+    parts = left.split(" + ")
+    if len(parts) <= 3:
+        return formula
+    return f"{' + '.join(parts[:3])} 외 {len(parts) - 3}개 항목 = {right}"
 
 
 def _bullets(lines, style="body"):
@@ -368,18 +417,50 @@ def _summary_block(result: ReportAiResult) -> list:
 
 
 # ── 본문 ──
-def _overview(llm) -> list:
-    lines = []
+# 개요: 첫 문장에 검토 범위(상권 연결 여부)를 밝히고, 이어지는 총평은 문장마다 줄을 나눠 짧게 보여 준다
+SCOPE_ON = "기획서와 연결한 상권 분석 데이터(지역·업종)를 함께 비교한 검토 결과입니다."
+SCOPE_OFF = "상권 분석을 연결하지 않아 기획서 내용만 검토한 결과입니다. 상권 비교는 포함되지 않았어요."
+
+
+def _overview(llm, connected: bool) -> list:
+    lines = [_p(SCOPE_ON if connected else SCOPE_OFF, "lead"), Spacer(1, 2 * mm)]
     if llm.business_item:
         lines.append(_p(f"사업 아이템: {llm.business_item}"))
     if llm.startup_type:
         lines.append(_p(f"창업 유형: {llm.startup_type}"))
     if llm.summary:
-        lines += [Spacer(1, 1.5 * mm), _ph(llm.summary)]
-    out = [_card(lines)] if lines else []
+        lines.append(Spacer(1, 1.5 * mm))
+        lines += [_ph(sentence) for sentence in _sentences(llm.summary)]
+    out = [_card(lines)]
     if llm.key_strengths:
         out += [Spacer(1, 3 * mm), _colored("핵심 강점", "#1D8A7D", "label")] + _bullets(llm.key_strengths)
     return out
+
+
+# "수치 근거가 있습니다: “…”" 의 인용이 표 칸을 이어 붙인 조각이면 읽기 어려우므로 "표에 수치가 있습니다 (금액 …)"로 줄인다.
+# 문장으로 끝나는 인용은 그대로 둔다.
+_SENTENCE_END = re.compile(r"[.!?]\s*$|(?:다|요|니다)\s*$")
+_STRENGTH_QUOTE = re.compile(r"^수치 근거가 있습니다: “(.+)”$", re.S)
+
+
+def _readable_strength(text: str) -> str:
+    m = _STRENGTH_QUOTE.match(text.strip())
+    if not m:
+        return text
+    quote = m.group(1).strip()
+    if _SENTENCE_END.search(quote):
+        return text
+    numbers = []
+    for found in NUMBER_PATTERN.finditer(quote):
+        token = re.sub(r"\s+", " ", found.group(0)).strip()
+        if token not in numbers:
+            numbers.append(token)
+    shown = " · ".join(numbers[:3])
+    return f"표에 수치가 있습니다 ({shown})" if shown else "표에 수치가 있습니다"
+
+
+def _norm_key(text: str) -> str:
+    return re.sub(r"[\s“”\"'…·\-—]", "", _nfc(text))[:24]
 
 
 # 항목별 상세 카드 (이름·등급·점수 머리 + 원문 근거 + 잘된 점 + 보완할 점). 쪽 중간에서 끊기지 않게 묶는다.
@@ -389,42 +470,63 @@ def _item_detail(item, grade):
         f'{escape(ITEM_LABELS.get(item.item_key, item.item_key))}  '
         f'<font color="{color}">{escape(grade or "-")} · {item_score(item.score)}점</font>', STYLES["h3"])
     block = [head]
+    quote_key = _norm_key(item.evidence.quote) if item.evidence.quote else None
     if item.evidence.quote:
         page = f" (p.{item.evidence.page})" if item.evidence.page else ""
         block += [Spacer(1, 1 * mm), _p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
-    if item.strengths:
-        block += [_colored("잘된 점", "#1D8A7D", "label")] + _bullets(item.strengths)
+    # 원문 근거로 이미 보여 준 문단은 잘된 점에서 다시 인용하지 않는다
+    strengths = []
+    for text in item.strengths:
+        m = _STRENGTH_QUOTE.match(text.strip())
+        if m and quote_key and _norm_key(m.group(1)) == quote_key:
+            continue
+        strengths.append(_readable_strength(text))
+    if strengths:
+        block += [_colored("잘된 점", "#1D8A7D", "label")] + _bullets(strengths)
     if item.gaps:
         block += [_colored("보완할 점", ACCENT_ORANGE, "label")] + _bullets(item.gaps)
     return KeepTogether([_card(block, bg=GRAY_LIGHT, bar=colors.HexColor(color)), Spacer(1, 3 * mm)])
 
 
-def _fit_cell(fit, reason, width, note=None) -> list:
-    cell = [_fit_badge(fit, width)]
-    for t in (reason, note):
-        if t:
-            cell += [Spacer(1, 1 * mm), _p(t, "cell_small")]
+def _fit_cell(fit, reason, width, note=None, label=None, note_color=None) -> list:
+    cell = [_fit_badge(fit, width, label)]
+    if reason:
+        cell += [Spacer(1, 1 * mm), _p(reason, "cell_small")]
+    if note:
+        cell += [Spacer(1, 1 * mm), Paragraph(escape(note), ParagraphStyle(
+            "fit_note", fontName=FONT_BOLD, fontSize=7.5, leading=10, textColor=colors.HexColor(note_color or ACCENT_ORANGE)))]
     return cell
+
+
+# 재무 판정 칸: 계산이 맞으면 "계산 일치"(보완할 점이 있으면 별도 "보완 제안 있음" 표시), 틀리면 "검토 필요", 값이 없으면 "확인 불가"
+def _finance_verdict(fit, has_fix: bool, width) -> list:
+    if fit == "FIT":
+        return _fit_cell("FIT", None, width, "보완 제안 있음" if has_fix else None, label="계산 일치", note_color="#8A5A00")
+    if fit == "REVIEW":
+        return _fit_cell("REVIEW", "계산 불일치", width)
+    return _fit_cell("UNKNOWN", "정보 누락", width)
 
 
 # 재무 수치 점검: fit 이 저장돼 있으면 그대로, 없으면 result(일치/불일치/근거 누락)로 대신 계산
 def _finance_section(result: ReportAiResult, finance_fit) -> list:
     by_label = {f.get("label"): f for f in (finance_fit or []) if isinstance(f, dict)}
     w = CONTENT_W
-    cols = [w * 0.17, w * 0.17, w * 0.42, w * 0.24]
+    cols = [w * 0.15, w * 0.15, w * 0.45, w * 0.25]
     rows, highlight = [], {}
     for i, c in enumerate(result.finance_checks):
         saved = by_label.get(c.label, {})
         fit = saved.get("fit") or RESULT_TO_FIT.get(c.result, "UNKNOWN")
-        reason = saved.get("fit_reason") or {"일치": "계산 일치", "불일치": "계산 불일치", "근거 누락": "정보 누락"}.get(c.result)
         fix = saved.get("fix")
-        middle = [_p(c.formula or "-", "cell")]
+        original = c.original or "-"
+        if " + " in original:   # 예전 형식(구성 항목이 줄줄이 적힌 값)이면 합계만
+            original = original.rsplit("= ", 1)[-1] if "=" in original else original
+        middle = [_p(_short_formula(c.formula), "cell")]
         if fix:
             if fit == "FIT":
-                fix = "보완하면 좋은 점: " + fix
+                fix = "보완하면 좋은 점: " + re.sub(r"^계산은 맞아요\.\s*", "", fix)
             middle += [Spacer(1, 1.5 * mm), _p(fix, "cell_fix")]
-        rows.append([_p(c.label, "cell_bold"), _p(c.original or "-", "cell_right"), middle,
-                     _fit_cell(fit, reason, cols[3] - 16)])
+        rows.append([_p(c.label, "cell_bold"), _p(original, "cell_right"), middle,
+                     _finance_verdict(fit, bool(fix) and fit == "FIT", cols[3] - 16)])
         if fit == "REVIEW":
             highlight[i] = "#FFF8F0"
     return _section("3. 재무 수치 점검") + [
@@ -440,21 +542,62 @@ def _get(d, *keys):
     return None
 
 
+# ── 상권 연결 정보 ──
+def _area_rows(area_comparison) -> list:
+    rows = (_get(area_comparison, "rows") or []) if isinstance(area_comparison, dict) else []
+    return [r for r in rows if isinstance(r, dict)]
+
+
+def _area_names(rows: list) -> tuple[str | None, str | None, str | None]:
+    """(지역, 상권 이름, 업종). 지역·업종 행의 상권 분석 값을 쓴다."""
+    by_key = {r.get("key"): r for r in rows}
+    region = by_key.get("region") or {}
+    industry = by_key.get("industry") or {}
+    return (_get(region, "analysisValue", "analysis_value"), _get(region, "analysisNote", "analysis_note"),
+            _get(industry, "analysisValue", "analysis_value"))
+
+
+# 상권 연결 정보 박스 (4번 맨 위): 연결한 상권과 자료 기준
+def _area_info_box(rows: list, data_quarter, predict_quarter) -> list:
+    region, place, industry = _area_names(rows)
+    where = " · ".join(x for x in (region, place, industry) if x)
+    lines = []
+    if where:
+        lines.append(_p(f"연결한 상권: {where}", "cell_bold"))
+    basis = []
+    if data_quarter:
+        basis.append(f"데이터 기준: {data_quarter}")
+    if predict_quarter:
+        basis.append(f"예측 분기: {predict_quarter}")
+    if basis:
+        lines.append(_p(" / ".join(basis), "small"))
+    return [_card(lines, bg=MINT_LIGHT, border=colors.HexColor("#BFE6DF"), bar=MINT), Spacer(1, 3 * mm)] if lines else []
+
+
+# 상권 미연결 안내 카드: 4번 섹션을 없애지 않고 같은 번호로 안내한다
+def _area_off_card() -> list:
+    body = [_p("상권 분석을 연결하지 않아 이 항목은 검토하지 않았어요.", "cell_bold"), Spacer(1, 1.5 * mm),
+            _p("상권 분석을 연결하면 주 연령대·피크 시간대·동일 업종 평균 월매출·점포 수·개폐업률을 기획서와 비교해 드려요.", "body"),
+            Spacer(1, 1.5 * mm),
+            _p("기획서 AI 검토 화면의 '상권 분석 결과 연결하기'를 켜고 저장한 분석을 고른 뒤 다시 검토해 보세요.", "small")]
+    return [KeepTogether(_section("4. 상권 분석 비교", with_break=False) + [_card(body, bg=GRAY_LIGHT)])]
+
+
 # 상권 비교: area_comparison(저장된 값, camelCase 또는 snake_case dict)의 rows 를 표로
-def _area_section(area_comparison, number: int) -> list:
-    rows_in = (_get(area_comparison, "rows") or []) if isinstance(area_comparison, dict) else []
+def _area_section(area_comparison, data_quarter=None, predict_quarter=None) -> list:
+    rows_in = _area_rows(area_comparison)
     if not rows_in:
         return []
     w = CONTENT_W
-    cols = [w * 0.15, w * 0.2, w * 0.41, w * 0.24]
+    cols = [w * 0.14, w * 0.22, w * 0.42, w * 0.22]
     rows, highlight = [], {}
     for i, r in enumerate(rows_in):
         fit = VERDICT_TO_FIT.get(_get(r, "verdict") or "") or AREA_RESULT_TO_FIT.get(_get(r, "result") or "", "UNKNOWN")
         missing = _get(r, "basisMissing", "basis_missing") or []
-        note = "근거 보완" if (fit == "REVIEW" and missing) else None
+        note = "근거 보완" if (fit in ("REVIEW", "FIT") and missing) else None
         plan = [_p(_get(r, "planValue", "plan_value") or "기획서에 없음", "cell")]
         quote = _get(r, "planQuote", "plan_quote")
-        if quote:
+        if quote:   # 원문은 여기 한 번만 보여 준다 (보완 문장에서는 다시 인용하지 않는다)
             plan += [Spacer(1, 1 * mm), _p(f"원문: {quote}", "cell_small")]
         fix = _get(r, "fix")
         if fix:
@@ -464,15 +607,15 @@ def _area_section(area_comparison, number: int) -> list:
         rows.append([_p(_get(r, "label") or "-", "cell_bold"),
                      [_p(_get(r, "analysisValue", "analysis_value") or "-", "cell"),
                       *([_p(_get(r, "analysisNote", "analysis_note"), "cell_small")] if _get(r, "analysisNote", "analysis_note") else [])],
-                     plan, _fit_cell(fit, None, cols[3] - 16, note)])
+                     plan, _fit_cell(fit, None, cols[3] - 16, note, note_color="#8A5A00" if fit == "FIT" else None)])
         if fit == "REVIEW":
             highlight[i] = "#FFF8F0"
-    return _section(f"{number}. 상권 분석 비교") + [
+    return _section("4. 상권 분석 비교") + _area_info_box(rows_in, data_quarter, predict_quarter) + [
         _p("연결한 상권 분석 값과 기획서 내용을 대조한 결과입니다.", "small"), Spacer(1, 2 * mm),
         _table(["항목", "상권 분석", "기획서 · 수정 방법", "판정"], rows, cols, highlight_rows=highlight)]
 
 
-# 한계 안내 (고정 문구). 출처·기준 분기를 모르면 그 문장은 뺀다. 상권 수치가 없으면 상권 문장도 뺀다.
+# 한계 안내 (고정 문구). 출처·기준 분기를 모르면 그 문장은 뺀다. 상권을 연결하지 않았으면 상권 문장 대신 미비교 안내를 쓴다.
 def _limits_text(has_area: bool, data_source, data_quarter) -> str:
     parts = []
     if has_area:
@@ -480,50 +623,70 @@ def _limits_text(has_area: bool, data_source, data_quarter) -> str:
             parts.append(f"이 보고서의 상권 수치는 {data_source}의 {data_quarter} 자료입니다.")
         parts.append("지역과 업종의 평균값이며 개별 점포의 실적을 뜻하지 않습니다.")
         parts.append("예측 매출은 모델의 추정치로 실제와 다를 수 있습니다.")
+    else:
+        parts.append("상권 분석을 연결하지 않아 시장 기준 비교는 이루어지지 않았습니다.")
     parts.append("기획서에 없는 정보와 보유 데이터로 확인할 수 없는 항목은 '정보 누락'과 '검증 불가'로 표시했습니다.")
     return " ".join(parts)
 
 
-# 모든 쪽: 위쪽 남색 띠, 아래쪽에 문서 이름과 "n / 전체"
-class _NumberedCanvas(rl_canvas.Canvas):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._saved_pages = []
+# 개선 제안의 출처 태그: 상권에서 온 것은 [상권], 재무 검산에서 온 것은 [재무] (상권을 연결한 보고서에서만 붙인다)
+AREA_TAG_PREFIX = "[상권]"
 
-    def showPage(self):
-        self._saved_pages.append(dict(self.__dict__))
-        self._startPage()
 
-    def save(self):
-        total = len(self._saved_pages)
-        for state in self._saved_pages:
-            self.__dict__.update(state)
-            self._draw_decor(total)
-            super().showPage()
-        super().save()
+def _suggestion_tag(problem: str, finance_labels: list[str]) -> tuple[str | None, str]:
+    text = (problem or "").strip()
+    if text.startswith(AREA_TAG_PREFIX):
+        return "상권", text[len(AREA_TAG_PREFIX):].strip()
+    if any(text.startswith(label) for label in finance_labels):
+        return "재무", text
+    return None, text
 
-    def _draw_decor(self, total: int):
-        page_w, page_h = A4
-        self.setFillColor(NAVY)
-        self.rect(0, page_h - 4 * mm, page_w, 4 * mm, stroke=0, fill=1)
-        self.setFillColor(MINT)
-        self.rect(0, page_h - 4 * mm, 28 * mm, 4 * mm, stroke=0, fill=1)
-        y = 10 * mm
-        self.setStrokeColor(LINE)
-        self.setLineWidth(0.5)
-        self.line(PAGE_MARGIN, y + 4 * mm, page_w - PAGE_MARGIN, y + 4 * mm)
-        self.setFont(FONT, 8)
-        self.setFillColor(GRAY)
-        self.drawString(PAGE_MARGIN, y, DOC_NAME)
-        self.drawRightString(page_w - PAGE_MARGIN, y, f"{self._pageNumber} / {total}")
+
+# 모든 쪽: 위쪽 남색 띠, 아래쪽에 문서 이름·상권 연결 여부와 "n / 전체"
+def _numbered_canvas(scope_label: str):
+    class _Canvas(rl_canvas.Canvas):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._saved_pages = []
+
+        def showPage(self):
+            self._saved_pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            total = len(self._saved_pages)
+            for state in self._saved_pages:
+                self.__dict__.update(state)
+                self._draw_decor(total)
+                super().showPage()
+            super().save()
+
+        def _draw_decor(self, total: int):
+            page_w, page_h = A4
+            self.setFillColor(NAVY)
+            self.rect(0, page_h - 4 * mm, page_w, 4 * mm, stroke=0, fill=1)
+            self.setFillColor(MINT)
+            self.rect(0, page_h - 4 * mm, 28 * mm, 4 * mm, stroke=0, fill=1)
+            y = 10 * mm
+            self.setStrokeColor(LINE)
+            self.setLineWidth(0.5)
+            self.line(PAGE_MARGIN, y + 4 * mm, page_w - PAGE_MARGIN, y + 4 * mm)
+            self.setFont(FONT, 8)
+            self.setFillColor(GRAY)
+            self.drawString(PAGE_MARGIN, y, f"{DOC_NAME} · {scope_label}")
+            self.drawRightString(page_w - PAGE_MARGIN, y, f"{self._pageNumber} / {total}")
+    return _Canvas
 
 
 # Gemini 검토 결과 → 검토 보고서 PDF (bytes)
 #  finance_fit      : 검토 때 저장한 재무 점검 적합성 목록 [{label, fit, fit_reason, fix}] (없으면 result 로 대신 계산)
-#  area_comparison  : 저장된 상권 비교 dict (연결 안 했으면 None → 상권 비교 쪽은 그리지 않음)
+#  area_comparison  : 저장된 상권 비교 dict (연결 안 했으면 None → 4번은 "연결하지 않음" 안내 카드)
 #  data_source, data_quarter : 한계 안내에 쓸 상권 자료 출처·기준 분기 (모르면 None → 그 문장 생략)
+#  predict_quarter  : 상권 연결 정보 박스에 쓸 예측 분기 (모르면 None)
+# 섹션 번호는 상권 연결 여부와 관계없이 고정: 1 개요 / 2 항목별 평가 / 3 재무 수치 점검 / 4 상권 분석 비교 / 5 개선 제안 / 6 최종 의견
 def build_report_pdf(result: ReportAiResult, source_file_name: str, finance_fit=None, area_comparison=None,
-                     data_source: str | None = None, data_quarter: str | None = None) -> bytes:
+                     data_source: str | None = None, data_quarter: str | None = None,
+                     predict_quarter: str | None = None) -> bytes:
     llm = result.llm
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -534,17 +697,26 @@ def build_report_pdf(result: ReportAiResult, source_file_name: str, finance_fit=
     grades = {g.item_key: g.grade for g in result.grades}
     created = datetime.now(KST).strftime("%Y.%m.%d")
 
+    # 상권 연결 여부: 예전에 4번 섹션을 넣고 빼던 조건(상권 비교 행이 있는지)과 같은 값
+    area_rows = _area_rows(area_comparison)
+    connected = bool(area_rows)
+    region, _, industry = _area_names(area_rows)
+    scope_text = ("상권 분석 연결됨" + "".join(f" · {x}" for x in (region, industry) if x)) if connected \
+        else "상권 분석 미연결 · 기획서 내용만 검토"
+
     story = [
         _p("StartFit", "brand"),
         _p("기획서 AI 검토 보고서", "title"),
         _p(f"파일명: {source_file_name}  ·  검토일: {created}", "meta"),
-        Spacer(1, 6 * mm),
+        Spacer(1, 1.5 * mm),
+        _scope_badge(scope_text, connected),
+        Spacer(1, 5 * mm),
     ]
     if llm.items:
         story += _summary_block(result)
 
     # 1. 개요
-    story += _section("1. 개요") + _overview(llm)
+    story += _section("1. 개요") + _overview(llm, connected)
 
     # 2. 항목별 평가
     if llm.items:
@@ -557,32 +729,45 @@ def build_report_pdf(result: ReportAiResult, source_file_name: str, finance_fit=
             Spacer(1, 4 * mm)]
         story += [_item_detail(i, grades.get(i.item_key)) for i in llm.items]
 
-    number = 3
+    # 3. 재무 수치 점검
     if result.finance_checks:
         story += _finance_section(result, finance_fit)
-        number += 1
-    area = _area_section(area_comparison, number)
-    if area:
-        story += area
-        number += 1
+    else:
+        story += _section("3. 재무 수치 점검") + [_card([_p("재무 수치를 읽지 못해 점검하지 못했어요.", "body")], bg=GRAY_LIGHT)]
 
+    # 4. 상권 분석 비교 (미연결이면 안내 카드)
+    story += _area_section(area_comparison, data_quarter, predict_quarter) if connected else _area_off_card()
+
+    # 5. 개선 제안
+    finance_labels = [c.label for c in result.finance_checks]
+    story += _section("5. 개선 제안")
     if llm.suggestions:
-        rows = [[_priority_badge(s.priority, CONTENT_W * 0.08), _ph(s.problem, "cell_bold"), _ph(s.action, "cell")]
-                for s in llm.suggestions]
-        story += _section(f"{number}. 개선 제안") + [
-            _table(["우선순위", "문제", "개선 방법"], rows, [CONTENT_W * 0.14, CONTENT_W * 0.34, CONTENT_W * 0.52],
-                   highlight_rows={i: ROW_HIGHLIGHT["높음"] for i, s in enumerate(llm.suggestions) if s.priority == "높음"})]
-        number += 1
+        rows = []
+        for s in llm.suggestions:
+            tag, problem = _suggestion_tag(s.problem, finance_labels)
+            tag = tag if connected else None   # 출처 태그는 상권을 연결한 보고서에서만
+            rows.append([_priority_badge(s.priority, CONTENT_W * 0.08),
+                         _tagged(tag, problem, "cell_bold", NUMBER_COLOR if tag == "상권" else "#13284A"),
+                         _ph(s.action, "cell")])
+        story += [_table(["우선순위", "문제", "개선 방법"], rows, [CONTENT_W * 0.14, CONTENT_W * 0.34, CONTENT_W * 0.52],
+                         highlight_rows={i: ROW_HIGHLIGHT["높음"] for i, s in enumerate(llm.suggestions) if s.priority == "높음"})]
+    else:
+        story += [_card([_p("추가로 제안할 개선 사항이 없어요.", "body")], bg=GRAY_LIGHT)]
+    if not connected:
+        story += [Spacer(1, 2 * mm), _p("상권 연결 시 상권 기준 개선 제안이 추가돼요.", "small")]
 
+    # 6. 최종 의견: 재무 → 상권 → 강점 활용 아이디어 → 마무리 순의 문단을 간격을 두고 보여 준다. 제목은 내용과 한 쪽에 묶는다.
     if llm.final_opinion:
-        story += _section(f"{number}. 최종 의견") + [_card([_ph(llm.final_opinion)])]
+        paragraphs = [p for p in re.split(r"\n\s*\n", llm.final_opinion.strip()) if p.strip()]
+        opinion_card = _card([_ph(p.replace("\n", " "), "opinion") for p in paragraphs])
+        story += [KeepTogether(_section("6. 최종 의견", with_break=False) + [opinion_card])]
 
     # 맨 끝: 한계 안내 (고정 문구)
     limits = [_colored("한계 안내", "#13284A", "label"), Spacer(1, 1 * mm),
               _p("이 보고서는 기획서의 완성도를 점검한 참고 자료이며, 창업 성공이나 지원사업 선정 결과를 보장하지 않습니다.", "small"),
               Spacer(1, 1 * mm),
-              _p(_limits_text(bool(area), data_source, data_quarter), "small")]
+              _p(_limits_text(connected, data_source, data_quarter), "small")]
     story += [Spacer(1, 8 * mm), KeepTogether([_card(limits, bg=colors.white)])]
 
-    doc.build(story, canvasmaker=_NumberedCanvas)
+    doc.build(story, canvasmaker=_numbered_canvas("상권 연결" if connected else "상권 미연결"))
     return buffer.getvalue()

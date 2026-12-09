@@ -167,7 +167,7 @@ def apply_narrative(llm_output: ReportAiLlmOutput, narrative: ReportNarrative | 
 # ─────────────────────────────────────────
 FINAL_OPINION_PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm_prompt" / "startfit_final_opinion_prompt.md"
 FINAL_OPINION_MIN_LEN = 200    # 이보다 짧거나 길면 다듬은 결과를 쓰지 않는다
-FINAL_OPINION_MAX_LEN = 900
+FINAL_OPINION_MAX_LEN = 1100
 EXCERPT_LEN = 800              # [기획서 원문 앞부분]으로 넘길 글자 수
 NUMBER_TOKEN = re.compile(r"\d[\d,]*(?:\.\d+)?")
 
@@ -196,7 +196,8 @@ async def polish_final_opinion(draft: str, materials: str, plan_text: str) -> st
                                             ("human", context)])
         polished = _text(getattr(out, "final_opinion", "")) if out else None
         polished = re.sub(r"\n{3,}", "\n\n", polished.replace("\r\n", "\n")) if polished else None
-        if polished and final_opinion_is_valid(polished, context):
+        # 숫자는 재료(사용 가능한 수치 포함)와 초안에 있는 것만 허용한다. 기획서 원문 일부의 숫자는 허용하지 않는다.
+        if polished and final_opinion_is_valid(polished, f"{materials}\n\n{draft}"):
             return polished
         print("[최종 의견] Gemini 결과가 형식·숫자 기준에 맞지 않아 규칙 초안을 씀")
         return None

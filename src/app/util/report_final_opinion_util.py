@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.util.report_finance_fit_util import FIT_RULES, LOAN_WORDS
 from app.util.report_finance_util import score_to_grade
@@ -24,7 +24,7 @@ ITEM_LABELS = {
 MAX_ADVICE = 3      # 보완 제안으로 쓰는 문제 수
 MAX_FINANCE = 2     # 그중 재무 문제 최대 개수 (재무만 줄줄이 나오지 않게)
 MAX_IDEAS = 2       # 강점 활용 아이디어 수
-MAX_DRAFT_LEN = 600  # 규칙 초안 길이 상한 (넘으면 보완 제안을 2개로 줄인다)
+MAX_DRAFT_LEN = 800  # 규칙 초안 길이 상한 (넘으면 보완 제안을 2개로 줄인다). 수치 문장이 들어가 600 → 800
 QUOTE_MIN = 15      # 강점 아이디어에 인용하는 기획서 문장의 최소 길이 (이보다 짧으면 표 조각으로 보고 뺀다)
 
 # 빠진 요소(ITEM_CHECKLIST 요소 이름) → 어떻게 채우면 되는지 방법 문장 ("~해 보세요"로 끝남)
@@ -87,6 +87,10 @@ class Candidate:
     advice: str      # 어떻게 설계하면 되는지 방법 문장
     severity: int    # 클수록 먼저
     source: str      # finance / area / item
+    facts: list[str] = field(default_factory=list)   # advice 앞에 붙이는 실제 수치 문장 (재무 점검 결과값만)
+
+    def text(self, facts: list[str] | None = None) -> str:
+        return " ".join([*(self.facts if facts is None else facts), self.advice])
 
 
 def _josa(word: str, with_batchim: str, without: str) -> str:
@@ -109,6 +113,64 @@ def _first_sentence(text: str, limit: int = 60) -> str:
 # ─────────────────────────────────────────
 # 재료 모으기 (3번 재무 · 4번 상권 · 2번 항목)
 # ─────────────────────────────────────────
+MAX_FACT_NUMBERS = 6   # 최종 의견 전체에 쓰는 수치 개수 상한
+_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _calc_value(check) -> str | None:
+    """검산식 'A + B = C (설명)' 에서 이미 계산된 결과 C 만 꺼낸다. 직접 계산하지 않는다."""
+    if not check.formula or "=" not in check.formula:
+        return None
+    tail = re.sub(r"\s*\(.*$", "", check.formula.rsplit("=", 1)[1].strip()).strip()
+    won = re.fullmatch(r"([\d,]+)원", tail)   # 예상 매출 검산식은 원 단위
+    if won:
+        return _won(int(won.group(1).replace(",", "")))
+    return tail or None
+
+
+def _checks_by_label(result) -> dict:
+    return {c.label: c for c in result.finance_checks}
+
+
+def _payback_parts(check) -> tuple[str, str, str] | None:
+    """'5,000만 원 ÷ 120만 원 = 약 42개월' → (창업 비용, 월 순이익, 회수 기간)"""
+    found = re.fullmatch(r"\s*(.+?)\s*÷\s*(.+?)\s*=\s*(약 [\d.]+개월)\s*", check.formula or "")
+    return found.groups() if found else None
+
+
+def _fact_for(label: str, check, finance) -> str | None:
+    """재무 점검 한 줄의 실제 값을 '무엇이 / 현재 몇' 문장으로. 값이 없으면 None (지어내지 않는다)."""
+    orig = check.original
+    if label == "투자금 회수 기간":
+        parts = _payback_parts(check)
+        if parts:
+            cost, profit, months = parts
+            return f"월 순이익 {profit} 기준으로 창업 비용 {cost}을 회수하는 데 {months}이 걸려요."
+        return f"기획서는 투자금 회수 기간을 {orig}으로 적었어요." if orig else None
+    if label == "자금 조달":
+        loan = next((i for i in finance.funding if re.search(LOAN_WORDS, i.name) and (i.amount or 0) > 0), None)
+        total = _calc_value(check)
+        if loan and _won(loan.amount):
+            if re.search(r"원리금|상환", loan.name):   # 매달 나가는 상환액
+                return f"대출 원리금으로 매달 {_won(loan.amount)}이 고정으로 나가요."
+            return f"자금 조달 중 {_josa(loan.name, '은', '는')} {_won(loan.amount)}이에요."
+        return f"자금 조달 합계는 {total}이에요." if total else None
+    templates = {
+        "창업 비용 합계": "창업 비용은 {v}이에요.",
+        "예상 매출": "월 매출은 {v}으로 잡혀 있어요.",
+        "운영 비용": "월 운영 비용은 {v}이에요.",
+        "월 순이익": "월 순이익은 {v}이에요.",
+        "손익분기점": "손익분기 월 매출은 {v}이에요.",
+    }
+    return templates[label].format(v=orig) if label in templates and orig else None
+
+
+def _mismatch_fact(check) -> str:
+    calc = _calc_value(check)
+    return f"{_josa(check.label, '은', '는')} 기재 {check.original}, 계산 {calc}이에요." if check.original and calc else \
+        (f"{check.label} 검산 결과는 {check.formula}이에요." if check.formula else "")
+
+
 def _finance_candidates(result, finance_fit, plan_text: str) -> list[Candidate]:
     out: list[Candidate] = []
     finance = result.llm.finance
@@ -116,20 +178,26 @@ def _finance_candidates(result, finance_fit, plan_text: str) -> list[Candidate]:
     if wrong:   # 불일치가 여러 건이어도 '계산을 다시 맞추라'는 하나의 문제로 묶는다
         shown = wrong[:2]
         names = ", ".join(c.label for c in shown) + (" 등" if len(wrong) > 2 else "")
-        formulas = " / ".join(f"{c.label} {c.formula}" for c in shown if c.formula)
-        detail = f" 검산 결과는 {formulas}입니다." if formulas else ""
-        out.append(Candidate("finance:mismatch", "재무 수치 계산",
-                             f"{_josa(names, '이', '가')} 검산과 맞지 않습니다.{detail} 항목별 금액을 표로 나눠 다시 합산하고, 합계와 월 순이익·회수 기간을 함께 고쳐 보세요.",
-                             100, "finance"))
+        facts = [f for f in (_mismatch_fact(c) for c in shown) if f]
+        # 수치 문장("A는 기재 X, 계산 Y예요.")이 이미 어긋남을 말하므로, 그게 있으면 "검산과 맞지 않아요" 문장은 되풀이하지 않는다
+        fix = "항목별 금액을 표로 나눠 다시 합산하고, 합계와 월 순이익·회수 기간을 함께 고쳐 보세요."
+        advice = fix if facts else f"{_josa(names, '이', '가')} 검산과 맞지 않아요. {fix}"
+        out.append(Candidate("finance:mismatch", "재무 수치 계산", advice, 100, "finance", facts))
     for c in result.finance_checks:
+        fact = None
+        try:
+            fact = _fact_for(c.label, c, finance)
+        except Exception:
+            pass
+        facts = [fact] if fact else []
         if c.result == "근거 누락":
             out.append(Candidate(f"finance:{c.label}", f"{c.label}의 계산 근거",
-                                 f"{_josa(c.label, '은', '는')} 계산에 쓴 항목과 금액을 한 표로 적어 두면 검산할 수 있습니다. 항목별 금액을 적어 보세요.",
-                                 75, "finance"))
+                                 f"{_josa(c.label, '은', '는')} 계산에 쓴 항목과 금액을 한 표로 적어 두면 검산할 수 있어요. 항목별 금액을 적어 보세요.",
+                                 75, "finance", facts))
         elif c.result == "일치" and finance_fit is not None:   # 계산은 맞지만 내용 기준으로 빠진 것 (finance_fit 계산이 실패했으면 건너뜀)
             rule = FIT_RULES.get(c.label)
             try:
-                issues = rule(finance, re.sub(r"[ \t ]+", " ", plan_text or "")) if rule else []
+                issues = rule(finance, re.sub(r"[ \t ]+", " ", plan_text or "")) if rule else []
             except Exception:
                 issues = []
             if not issues:
@@ -137,16 +205,27 @@ def _finance_candidates(result, finance_fit, plan_text: str) -> list[Candidate]:
             loan = next((i for i in finance.funding if re.search(LOAN_WORDS, i.name) and (i.amount or 0) > 0), None)
             interest = next((i for i in issues if i["name"] == "운영 비용의 이자 항목"), None)
             if interest and loan:
+                checks = _checks_by_label(result)
+                pay, prof = checks.get("투자금 회수 기간"), checks.get("월 순이익")
+                loan_facts = ([f"대출 원리금으로 매달 {_won(loan.amount)}이 고정으로 나가요."] if re.search(r"원리금|상환", loan.name)
+                              else [f"{_josa(loan.name, '은', '는')} {_won(loan.amount)}이에요."])
+                parts = _payback_parts(pay) if pay else None
+                if parts:
+                    loan_facts.append(f"월 순이익 {parts[1]} 기준 회수 기간 {parts[2]}은 이자를 반영하기 전 값이에요.")
+                elif prof and prof.original:
+                    loan_facts.append(f"현재 월 순이익 {prof.original}은 이자를 반영하기 전 값이에요.")
                 out.append(Candidate("finance:interest", "대출 이자 반영",
-                                     f"{loan.name} {_won(loan.amount)}의 월 이자를 운영 비용에 한 줄로 넣고, 월 순이익과 회수 기간을 다시 계산해 보세요.",
-                                     78, "finance"))
+                                     "이 대출의 월 이자를 운영 비용 항목에 따로 적고, 월 순이익과 회수 기간을 다시 계산해 보세요.",
+                                     78, "finance", loan_facts))
                 continue
             first = issues[0]
             if "note" in first:
                 advice = f"{first['note']} {first['ask']} 적어 보세요."
             else:
                 advice = f"{c.label} 근거로 {first['ask']} 적어 보세요."
-            out.append(Candidate(f"finance:{c.label}", f"{c.label}의 근거", advice, 60, "finance"))
+            # 대출 관련 보완은 먼저, 회수 기간·손익분기는 그다음, 나머지는 기본 순서
+            severity = 72 if (c.label == "자금 조달" and loan) else 62 if c.label in ("투자금 회수 기간", "손익분기점") else 60
+            out.append(Candidate(f"finance:{c.label}", f"{c.label}의 근거", advice, severity, "finance", facts))
     return out
 
 
@@ -159,29 +238,29 @@ def _area_advice(row: dict) -> tuple[str, str] | None:
     if differs and a and p:
         if key == "mainAge":
             return (f"주 고객 연령대 근거",
-                    f"상권 데이터에서 매출 비중이 가장 큰 연령대는 {a}로 나옵니다. 기획서가 주 고객으로 잡은 {p}의 근거로 인근 직장 인구 수나 "
+                    f"상권 데이터에서 매출 비중이 가장 큰 연령대는 {a}로 나와요. 기획서가 주 고객으로 잡은 {p}의 근거로 인근 직장 인구 수나 "
                     f"점심 시간대 후보지 앞 유동인구를 직접 세어 본 결과를 넣고, {a} 고객을 위한 메뉴나 시간대도 함께 설계해 보세요.")
         if key == "genderShare":
-            return ("고객 성별 근거", f"상권 매출은 {a}인데 기획서는 {p}로 잡았습니다. 이 성별 고객을 끌어올 메뉴와 홍보 방식을 정해 적어 보세요.")
+            return ("고객 성별 근거", f"상권 매출은 {a}인데 기획서는 {p}로 잡았어요. 이 성별 고객을 끌어올 메뉴와 홍보 방식을 정해 적어 보세요.")
         if key == "peakTime":
-            return ("피크 시간대 운영", f"상권의 피크 시간대는 {a}인데 기획서는 {p}입니다. 영업 시간표를 피크 시간대에 맞춰 인력과 준비 시간을 다시 배치해 보세요.")
+            return ("피크 시간대 운영", f"상권의 피크 시간대는 {a}인데 기획서는 {_josa(p, '이에요', '예요')}. 영업 시간표를 피크 시간대에 맞춰 인력과 준비 시간을 다시 배치해 보세요.")
         if key == "topWeekday":
-            return ("요일별 운영", f"상권에서 매출이 가장 높은 요일은 {a}입니다. 이 요일의 인력과 재료 준비량을 다른 요일보다 넉넉하게 잡는 운영안을 적어 보세요.")
+            return ("요일별 운영", f"상권에서 매출이 가장 높은 요일은 {_josa(a, '이에요', '예요')}. 이 요일의 인력과 재료 준비량을 다른 요일보다 넉넉하게 잡는 운영안을 적어 보세요.")
         if key == "avgMonthlySales":
             rate = row.get("diffRate")
             gap = f"{abs(rate):.0f}% {'높게' if rate > 0 else '낮게'} " if rate is not None else ""
             return ("예상 매출 근거",
-                    f"기획서의 예상 매출 {p}은 상권 평균 월매출 {a}보다 {gap}잡혀 있습니다. 좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, "
+                    f"기획서의 예상 매출 {p}은 상권 점포당 평균 월매출 {a}보다 {gap}잡혀 있어요. 좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, "
                     f"상권 평균과 다른 이유를 한 줄로 적어 보세요.")
         if key == "sameStoreCount":
-            return ("경쟁 점포 파악", f"상권 데이터의 동종 점포는 {a}인데 기획서는 {p}로 적었습니다. 직접 걸어서 확인한 경쟁 점포 목록을 만들고 우리 가게와 다른 점을 비교해 적어 보세요.")
+            return ("경쟁 점포 파악", f"상권 데이터의 동종 점포는 {a}인데 기획서는 {p}로 적었어요. 직접 걸어서 확인한 경쟁 점포 목록을 만들고 우리 가게와 다른 점을 비교해 적어 보세요.")
         if key in ("region", "industry"):
             return (f"상권 분석과 기획서의 {label} 차이",
-                    f"상권 분석은 {a}인데 기획서는 {p}로 적혀 있습니다. 둘 중 하나로 {label} 기준을 맞추거나, 다른 이유를 한 줄로 적어 보세요.")
-        return (f"{label} 차이", f"상권 데이터의 {_josa(label, '은', '는')} {a}인데 기획서는 {p}입니다. 차이가 나는 이유를 한 줄로 적어 보세요.")
+                    f"상권 분석은 {a}인데 기획서는 {p}로 적혀 있어요. 둘 중 하나로 {label} 기준을 맞추거나, 다른 이유를 한 줄로 적어 보세요.")
+        return (f"{label} 차이", f"상권 데이터의 {_josa(label, '은', '는')} {a}인데 기획서는 {_josa(p, '이에요', '예요')}. 차이가 나는 이유를 한 줄로 적어 보세요.")
     if missing:   # 값은 맞지만 근거가 빠진 경우 (근거 보완)
         names = ", ".join(missing[:2])
-        return (f"{label} 근거 보완", f"{_josa(label, '은', '는')} 상권 데이터와 맞지만 {_josa(names, '이', '가')} 빠져 있습니다. 기획서에 {names}를 한 줄로 적어 두세요.")
+        return (f"{label} 근거 보완", f"{_josa(label, '은', '는')} 상권 데이터와 맞지만 {_josa(names, '이', '가')} 빠져 있어요. 기획서에 {names}를 한 줄로 적어 두세요.")
     return None
 
 
@@ -290,6 +369,20 @@ def build_opinion_draft(result, plan_text: str, area_comparison, finance_fit) ->
     return draft
 
 
+def _budget_facts(picked: list[Candidate]) -> list[list[str]]:
+    """수치 문장은 앞선(급한) 제안부터 채우고, 전체 수치가 MAX_FACT_NUMBERS 를 넘으면 뒤 문장은 뺀다 (수치 없는 기존 문장으로)."""
+    left, out = MAX_FACT_NUMBERS, []
+    for c in picked:
+        kept = []
+        for f in c.facts:
+            n = len(_NUM.findall(f))
+            if n <= left:
+                kept.append(f)
+                left -= n
+        out.append(kept)
+    return out
+
+
 def _compose(result, picked: list[Candidate]) -> str:
     strong = strong_items(result)
     paragraphs: list[str] = []
@@ -300,31 +393,38 @@ def _compose(result, picked: list[Candidate]) -> str:
         weak = picked[0].headline
         if best:
             paragraphs.append(f"이 기획서는 {_josa(ITEM_LABELS[best.item_key], '이', '가')} 가장 탄탄하지만, "
-                              f"{_josa(weak, '이', '가')} 가장 큰 보완 과제입니다.")
+                              f"{_josa(weak, '이', '가')} 가장 큰 보완 과제예요.")
         else:
-            paragraphs.append(f"이 기획서는 전반적으로 보강이 필요하고, 특히 {_josa(weak, '이', '가')} 가장 큰 보완 과제입니다.")
+            paragraphs.append(f"이 기획서는 전반적으로 보강이 필요하고, 특히 {_josa(weak, '이', '가')} 가장 큰 보완 과제예요.")
     elif best:
-        paragraphs.append(f"이 기획서는 {_josa(ITEM_LABELS[best.item_key], '이', '가')} 가장 탄탄하고, 눈에 띄는 큰 약점은 보이지 않습니다.")
+        paragraphs.append(f"이 기획서는 {_josa(ITEM_LABELS[best.item_key], '이', '가')} 가장 탄탄하고, 눈에 띄는 큰 약점은 보이지 않아요.")
     else:
-        paragraphs.append("이 기획서는 전체 항목이 고르게 갖춰져 있습니다.")
+        paragraphs.append("이 기획서는 전체 항목이 고르게 갖춰져 있어요.")
 
     # ② 보완 제안: 가장 중요한 2~3개 (방법 제안)
+    # 재무 보완 → 상권·항목 보완 순으로 문단을 나눠, 서로 다른 이야기가 한 문단에 뭉치지 않게 한다
     if picked:
-        paragraphs.append(" ".join(c.advice for c in picked))
+        texts = [(c.source, c.text(f)) for c, f in zip(picked, _budget_facts(picked))]
+        finance_text = " ".join(t for source, t in texts if source == "finance")
+        other_text = " ".join(t for source, t in texts if source != "finance")
+        paragraphs += [t for t in (finance_text, other_text) if t]
 
-    # ③ 강점을 살린 아이디어 (기획서에 실제로 적힌 문장에서 출발)
+    # ③ 강점을 살린 아이디어 (기획서에 실제로 적힌 문장에서 출발). 항목마다 같은 틀이 되지 않게 시작과 끝을 번갈아 쓴다
     ideas = []
-    for item in strong[:MAX_IDEAS]:
+    for n, item in enumerate(strong[:MAX_IDEAS]):
         name = ITEM_LABELS[item.item_key]
         quote = _quote_from_strengths(item)
         elements = _elements_from_strengths(item)
+        topic = _josa(name, "은", "는") if n == 0 else _josa(name, "도", "도")
         if quote:
-            lead = f"{_josa(name, '은', '는')} “{quote}”처럼 구체적으로 적어 두셨습니다."
+            lead = f"{topic} “{quote}”처럼 구체적으로 적어 두셨어요." if n == 0 else f"{topic} “{quote}”라고 적어 두신 점이 좋아요."
         elif elements:
-            lead = f"{_josa(name, '은', '는')} {elements}까지 구체적으로 다루고 있습니다."
+            lead = f"{topic} {elements}까지 구체적으로 다루고 있어요." if n == 0 else f"{topic} {elements}까지 잘 담겨 있어요."
         else:
-            lead = f"{_josa(name, '은', '는')} 잘 설계되어 있습니다."
-        ideas.append(f"{lead} 이를 활용해 {STRENGTH_IDEAS[item.item_key]} 시도해 보는 건 어떨까요?")
+            lead = f"{topic} 잘 설계되어 있어요."
+        idea = STRENGTH_IDEAS[item.item_key]
+        tail = f"이를 활용해 {idea} 시도해 보면 어떨까요?" if n == 0 else f"여기에 더해 {idea} 시도해 봐도 좋겠어요."
+        ideas.append(f"{lead} {tail}")
     if ideas:
         paragraphs.append(" ".join(ideas))
 
@@ -351,9 +451,13 @@ def build_opinion_materials(result, plan_text: str, area_comparison, finance_fit
     for c in result.finance_checks:
         detail = f" (원문 {c.original})" if c.original else ""
         lines.append(f"- {c.label}: {c.result}{detail}" + (f" / 검산 {c.formula}" if c.result == "불일치" and c.formula else ""))
-    for c in _finance_candidates(result, finance_fit, plan_text):
+    cands = _finance_candidates(result, finance_fit, plan_text)
+    for c in cands:
         if c.severity < 100:
             lines.append(f"- 빠진 내용: {c.advice}")
+    facts = [f for c in sorted(cands, key=lambda c: -c.severity) for f in c.facts]
+    lines += ["", "[사용 가능한 수치] (최종 의견의 숫자는 아래 문장과 이 재료에 있는 값만 쓴다)"]
+    lines += [f"- {f}" for f in facts] or ["- 없음 (수치 없이 쓴다)"]
     lines += ["", "[4번 상권 분석 비교]"]
     flagged = _area_candidates(area_comparison)
     if area_comparison is None:
@@ -380,3 +484,26 @@ def build_opinion_materials(result, plan_text: str, area_comparison, finance_fit
             lines.append(f"- {ITEM_LABELS.get(item.item_key, item.item_key)}: {item.evidence.quote}")
     lines.append("</opinion_materials>")
     return "\n".join(lines)
+
+
+# ─────────────────────────────────────────
+# 상권 연결 여부 문장 (연결 O/X 보고서의 최종 의견이 거의 같아 보이지 않게 반드시 한 문장을 넣는다)
+# ─────────────────────────────────────────
+AREA_ON_SENTENCE = "상권 비교 결과도 함께 반영했어요."
+AREA_OFF_SENTENCE = ("상권 분석을 연결하지 않아 상권 기준 의견은 포함하지 않았어요. "
+                     "연결하면 주 연령대·매출 규모 같은 시장 기준 의견도 받을 수 있어요.")
+
+
+def add_area_scope_to_opinion(opinion: str, connected: bool) -> str:
+    """연결 O: 맨 끝에 "상권 비교 결과도 함께 반영했어요." / 연결 X: 마지막 문단 앞에 상권 기준 의견 미포함 안내.
+    이미 들어 있으면 다시 넣지 않는다."""
+    text = (opinion or "").strip()
+    if not text:
+        return text
+    paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if connected:
+        if AREA_ON_SENTENCE not in text:
+            paragraphs[-1] = f"{paragraphs[-1].rstrip()} {AREA_ON_SENTENCE}"
+    elif "상권 분석을 연결하지 않아" not in text:
+        paragraphs.insert(max(len(paragraphs) - 1, 0), AREA_OFF_SENTENCE)
+    return "\n\n".join(paragraphs)

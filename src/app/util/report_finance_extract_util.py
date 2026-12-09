@@ -66,7 +66,7 @@ SECTION_RULES = [
 ITEM_RULES = [
     ("startup", r"보증금|권리금|인테리어|시설비|설비|장비|집기|초기\s*(?:재고|자재|재료|물품)|간판|가맹비"),
     ("funding", r"자기\s*자본|자기\s*자금|자부담|대출|차입|정책\s*자금|지원금|투자\s*유치"),
-    ("monthly", r"임대료|월세|인건비|급여|재료비|원재료|자재비|공과금|관리비|통신비|소모품"),
+    ("monthly", r"임대료|월세|인건비|급여|재료비|원재료|자재비|공과금|관리비|통신비|소모품|수수료"),
 ]
 
 TOTAL_PATTERN = r"^\W*(합계|총계|총액|계)\b|합\s*계"
@@ -106,7 +106,34 @@ def _item_kind(text: str) -> str | None:
 SUMMARY_LINE_PATTERN = r"매출|이익|순\s*수익|손[익의]\s*분기|회수|객단가"
 
 
+def _is_result_row(text: str) -> bool:
+    """첫 금액 앞의 이름이 매출·이익·손익분기·회수·객단가면 결과 행이다 ("월 예상 순이익 841만 원 3,000만 원 − 운영 비용 2,159만 원").
+    이런 행에 재료비·인건비 같은 말이 같이 있어도 그 안의 금액은 비용 항목이 아니다."""
+    spans = _amount_spans(text)
+    if not spans:
+        return False
+    label = re.sub(r"[(（][^)）]*[)）]", "", text[:spans[0][1]])   # "재료비 (매출의 35%) 1,006만 원"의 괄호 속 말은 보지 않는다
+    # 이름이 결과 말로 시작하면 결과 행. 이름 중간에만 있고 비용 말("매출 대비 재료비")이 같이 있으면 비용 항목으로 본다
+    head = re.sub(r"^[\W\d]*(?:월\s*)?(?:총\s*)?(?:예상\s*)?", "", label)
+    if re.match(SUMMARY_LINE_PATTERN, head):
+        return True
+    return re.search(SUMMARY_LINE_PATTERN, label) is not None and re.search(COST_WORD, label) is None
+
+
+def _is_fixed_variable_row(text: str) -> bool:
+    """운영 비용 표의 "구분" 칸이 이름 바로 뒤에 붙은 행: "임대료 고정 280만 원", "재료비 변동 900만 원", "마케팅 고정 50만 원".
+    이름에 재료비·임대료 같은 말이 없어도("포장재", "마케팅", "대출 원리금 상환") 월 운영 비용 항목이다."""
+    spans = _amount_spans(text)
+    if not spans:
+        return False
+    return re.search(r"(?:^|\s)(?:고정|변동)\s*$", text[:spans[0][1]]) is not None
+
+
 def _row_kind(section: str, text: str, has_finance_section: bool) -> str | None:
+    if _is_result_row(text):
+        return None
+    if _is_fixed_variable_row(text) and not re.search(TOTAL_PATTERN, text):
+        return "monthly"
     if not has_finance_section:
         return _item_kind(text)
     kind = _item_kind(text)
@@ -177,6 +204,35 @@ def _find_count(text: str, pattern: str) -> int | None:
     return int(_to_number(m.group(1))) if m else None
 
 
+# 월 영업일 수: "× 25일", "영업일 25일", "월 25일 영업" 순으로 믿는다.
+# 예전에는 "월 N일"만 찾아서 "창업 예정일 2027년 3월 2일"의 "월 2일"을 영업일로 잘못 읽었다 (25일이 2일로 검산되던 원인).
+STRONG_DAYS_PATTERNS = (
+    r"[×xX*]\s*(\d{1,2})\s*일",                                                   # 산식의 마지막 곱: × 25일
+    r"영업일(?:\s*수)?\s*[은는:：]?\s*(?:월\s*|한\s*달\s*)?(?:약\s*)?(\d{1,2})\s*일",   # 영업일 25일
+    r"(?:한\s*달|매월|월)\s*(?:약\s*)?(\d{1,2})\s*일\s*(?:을\s*)?(?:영업|운영|근무|오픈|가동)",   # 월 25일 영업
+)
+WEAK_DAYS_PATTERN = r"(?:한\s*달|매월|월)\s*(?:약\s*)?(\d{1,2})\s*일"   # 월 25일 (날짜와 구분해서 쓴다)
+
+
+def _valid_days(n: int | None) -> int | None:
+    return n if n is not None and 1 <= n <= 31 else None
+
+
+def find_operating_days(text: str, strong_only: bool = False) -> int | None:
+    """월 영업일 수. "3월 2일" 같은 날짜는 영업일로 보지 않는다. 없으면 None."""
+    for pattern in STRONG_DAYS_PATTERNS:
+        days = _valid_days(_find_count(text, pattern))
+        if days:
+            return days
+    if strong_only:
+        return None
+    for m in re.finditer(WEAK_DAYS_PATTERN, text):
+        if m.group(0).startswith("월") and re.search(r"\d\s*$", text[:m.start()]):
+            continue   # 바로 앞이 숫자면 "3월 2일"의 "월"(달 이름)
+        return _valid_days(int(m.group(1)))
+    return None
+
+
 def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
     """[(section, 문단), ...] → FinanceRaw 필드 이름별 값 (dict)."""
     values = {
@@ -201,7 +257,7 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
         if values["daily_customers"] is None:
             values["daily_customers"] = _find_count(text, r"하루[^×x*=,.]*?(\d+)\s*(?:명|마리|건|팀|잔|개|인)")
         if values["operating_days"] is None:
-            values["operating_days"] = _find_count(text, r"월\s*(\d+)\s*일")
+            values["operating_days"] = find_operating_days(text)
         if values["material_ratio"] is None:
             m = re.search(r"매출(?:액)?의\s*(?:약\s*)?(\d+(?:\.\d+)?)\s*%", text)
             values["material_ratio"] = float(m.group(1)) if m else None
@@ -247,6 +303,21 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
         won, start = amounts[0]
         is_total = bool(re.search(TOTAL_PATTERN, text))
         rows = [{"name": name, "amount": amount} for name, amount in _row_items(text)]
+        # 한 줄에 월 비용과 창업 비용이 같이 있으면("임대료 고정 280만 원 보증금 2,500만 원") 항목 이름으로 칸을 따로 정한다.
+        # 줄 단위로만 정하면 월세가 창업 비용으로 들어가 손익분기점의 고정비에서 빠진다.
+        if len(rows) >= 2 and not is_total:
+            if _is_fixed_variable_row(text):
+                # "대출 원리금 상환 고정 54만 원 3,000만 원, 연 3%…", "배달 수수료 고정 135만 원 배달 매출 750만 원 × 18%":
+                # 첫 금액만 이 줄의 월 비용이고, 뒤의 금액은 설명이다 (보증금처럼 이름이 분명한 창업·조달 항목만 따로 읽는다)
+                per_item = ["monthly"] + [k if k in ("startup", "funding") else None for k in (_item_kind(r["name"]) for r in rows[1:])]
+            else:
+                per_item = [_item_kind(r["name"]) or kind for r in rows]
+            if len(set(per_item)) > 1 or None in per_item:
+                for target in ("startup", "funding", "monthly"):
+                    picked = [r for r, k in zip(rows, per_item) if k == target]
+                    if picked:
+                        values[{"startup": "startup_costs", "funding": "funding", "monthly": "monthly_costs"}[target]].extend(picked)
+                continue
         if kind == "startup":
             if is_total:
                 values["startup_cost_total"] = won
@@ -281,4 +352,120 @@ def extract_finance(paragraphs: list[tuple[str, str]]) -> FinanceRaw:
     values = extract_finance_values(paragraphs)
     for key in ("startup_costs", "funding", "monthly_costs"):
         values[key] = [CostItem(**item) for item in values[key]]
-    return FinanceRaw(**values)
+    return sanitize_finance(FinanceRaw(**values), "\n".join(para for _, para in paragraphs))
+
+
+# ─────────────────────────────────────────
+# 항목 목록 정리 (규칙 추출·Gemini 추출 공통)
+# 비용 항목에 "합계·결과 행"(월 매출, 월 운영 비용 합계, 월 순이익, 손익분기, 회수 기간 …)이 섞이면
+# 검산 합계가 부풀려진다. 항목 이름을 보고 세부 항목만 남기고, 뺀 행은 로그로 남긴다.
+# ─────────────────────────────────────────
+TOTAL_WORD = r"합\s*계|총\s*계|소\s*계|총\s*액|총\s*금액"
+# 비용 항목처럼 보이는 이름 (이 말이 있으면 "매출 대비 재료비" 같은 이름은 합계 행으로 보지 않는다)
+COST_WORD = r"재료|원가|인건|급여|임대|월세|임차|공과|관리비|통신|소모|마케팅|광고|보험|감가|대출|이자|수수료|포장재|포장비|세금|보증금|권리|인테리어|시설|설비|장비|집기|간판|가맹|자기\s*자[본금]|자부담|지원금|운영\s*자금|예비"
+# 결과·합계 이름: 매출·이익·손익분기·회수 기간·객단가, "월 운영 비용"처럼 합계만 가리키는 말, 고정비·변동비 소계
+RESULT_WORD = r"매출|이익|순\s*수익|손[익의]\s*분기|회수|객단가"
+LABEL_ONLY = r"^\W*(?:월\s*)?(?:총\s*)?(?:운영\s*|고정\s*|변동\s*)?(?:비용|지출|비)\W*$|^\W*(?:월\s*)?(?:고정|변동)\s*비(?:용)?\W*$"
+MIN_ITEM_WON = 10_000   # 1만 원 미만은 비용 항목이 아니라 메뉴 가격·단가가 섞인 것으로 본다
+
+
+def _summary_reason(name: str) -> str | None:
+    """항목 이름이 합계·결과 행이면 이유를, 세부 항목이면 None."""
+    bare = re.sub(r"[(（][^)）]*[)）]", "", name or "").strip()   # "재료비 (매출의 35%)" → "재료비"
+    if re.search(TOTAL_WORD, bare):
+        return "합계 행"
+    if re.search(COST_WORD, bare):
+        return None
+    if re.search(RESULT_WORD, bare):
+        return "매출·이익·손익분기·회수 행"
+    if re.search(LABEL_ONLY, bare):
+        return "비용 합계·소계 행"
+    return None
+
+
+def _name_words(name: str) -> set[str]:
+    bare = re.sub(r"[(（][^)）]*[)）]", " ", name or "")
+    return set(re.findall(r"[가-힣A-Za-z]{3,}", bare))
+
+
+def _clean_list(label: str, items: list[CostItem], excluded: list[str]) -> tuple[list[CostItem], list[CostItem]]:
+    """(남긴 항목, 합계로 본 항목). 뺀 행은 excluded 에 이유와 함께 적는다."""
+    kept, totals, seen = [], [], set()
+    for item in items:
+        won = item.amount
+        reason = _summary_reason(item.name)
+        if reason:
+            excluded.append(f"{label} '{item.name}' {won:,}원 → {reason}" if won is not None else f"{label} '{item.name}' → {reason}")
+            if reason in ("합계 행", "비용 합계·소계 행"):
+                totals.append(item)
+            continue
+        if won is not None and won < MIN_ITEM_WON:
+            excluded.append(f"{label} '{item.name}' {won:,}원 → 1만 원 미만(단가로 판단)")
+            continue
+        key = (re.sub(r"\s+", "", item.name), won)
+        if key in seen:
+            excluded.append(f"{label} '{item.name}' {won:,}원 → 같은 항목이 두 번 들어 있음")
+            continue
+        # 자금 조달은 같은 대출이 요약 줄과 상세 줄에 이름만 조금 다르게 두 번 적히기 쉽다
+        # ("정책자금 3,000만 원" / "소상공인 정책자금 대출 (연 3%, 5년 상환) 3,000만 원"). 금액이 같고 이름에 같은 낱말이 있으면 한 번만 센다.
+        if label == "자금 조달" and won is not None:
+            words = _name_words(item.name)
+            twin = next((k for k in kept if k.amount == won and words & _name_words(k.name)), None)
+            if twin is not None:
+                excluded.append(f"{label} '{item.name}' {won:,}원 → '{twin.name}'과 같은 항목으로 보고 한 번만 셈")
+                continue
+        seen.add(key)
+        kept.append(item)
+    return kept, totals
+
+
+def _drop_total_like(label: str, items: list[CostItem], known_total: int | None, excluded: list[str]) -> tuple[list[CostItem], int | None]:
+    """나머지 항목의 합(또는 이미 읽은 합계)과 같은 금액인 항목은 합계 행이 항목으로 들어온 것으로 보고 뺀다."""
+    for item in list(items):
+        others = [i for i in items if i is not item and i.amount is not None]
+        if len(others) < 2 or item.amount is None:
+            continue
+        if item.amount == sum(i.amount for i in others) or (known_total is not None and item.amount == known_total):
+            excluded.append(f"{label} '{item.name}' {item.amount:,}원 → 다른 항목의 합계와 같아 합계 행으로 판단")
+            items = [i for i in items if i is not item]
+            known_total = known_total if known_total is not None else item.amount
+    return items, known_total
+
+
+def sanitize_finance(finance: FinanceRaw, text: str | None = None) -> FinanceRaw:
+    """추출된 재무 값에서 합계·결과 행을 비용 항목에서 빼고, 영업일 수를 원문으로 다시 확인한다. 뺀 내용은 로그로 남긴다."""
+    excluded: list[str] = []
+    data = finance.model_dump()
+
+    startup, startup_totals = _clean_list("창업 비용", finance.startup_costs, excluded)
+    funding, funding_totals = _clean_list("자금 조달", finance.funding, excluded)
+    monthly, monthly_totals = _clean_list("월 운영 비용", finance.monthly_costs, excluded)
+
+    startup_total = finance.startup_cost_total
+    if startup_total is None and startup_totals:
+        startup_total = startup_totals[0].amount
+    monthly_total = finance.monthly_cost_total
+    if monthly_total is None and monthly_totals:
+        monthly_total = monthly_totals[0].amount
+
+    startup, startup_total = _drop_total_like("창업 비용", startup, startup_total, excluded)
+    # 자금 조달은 창업 비용 합계와 같은 금액의 줄("총 필요 자금")이 항목으로 들어오기 쉬워 그 합계도 함께 본다
+    funding, _ = _drop_total_like("자금 조달", funding, startup_total, excluded)
+    monthly, monthly_total = _drop_total_like("월 운영 비용", monthly, monthly_total, excluded)
+
+    data.update(startup_costs=startup, funding=funding, monthly_costs=monthly,
+                startup_cost_total=startup_total, monthly_cost_total=monthly_total)
+
+    if text:
+        strong = find_operating_days(re.sub(r"[ \t ]+", " ", text), strong_only=True)
+        days = finance.operating_days
+        if strong and days != strong:
+            excluded.append(f"월 영업일 수 {days} → {strong}일로 바로잡음 (원문 산식·영업일 표기 기준)")
+            data["operating_days"] = strong
+        elif days is not None and _valid_days(days) is None:
+            excluded.append(f"월 영업일 수 {days} → 31일을 넘거나 1일 미만이라 비움")
+            data["operating_days"] = None
+
+    for line in excluded:
+        print(f"[재무 추출] 제외·보정: {line}")
+    return FinanceRaw(**data)
