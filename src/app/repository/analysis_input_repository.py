@@ -1,5 +1,5 @@
 from fastapi import Depends
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.postgresql import get_postgresql_db
@@ -90,6 +90,15 @@ class AnalysisInputRepository:
         )
         result = await self.db.execute(query)
         return list(result.scalars().all())
+
+    # [지원사업 지역 매칭] 상권코드가 속한 행정동 코드를 가져온다 (없으면 None)
+    async def get_dong_code(self, trdar_cd: str) -> str | None:
+        query = text(
+            "SELECT dong_code FROM area_context_stat "
+            "WHERE trdar_cd = :trdar_cd AND dong_code IS NOT NULL LIMIT 1"
+        )
+        result = await self.db.execute(query, {"trdar_cd": trdar_cd})
+        return result.scalar_one_or_none()
 
 
 def get_analysis_input_repository(db: AsyncSession = Depends(get_postgresql_db)):
