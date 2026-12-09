@@ -269,6 +269,8 @@ def _area_candidates(area_comparison) -> list[Candidate]:
         return []
     out: list[Candidate] = []
     for row in area_comparison.get("rows") or []:
+        if row.get("grade"):   # 등급이 매겨진 상권 행은 맨 앞 상권 문단(build_area_paragraph)에서 다룬다
+            continue
         try:
             got = _area_advice(row)
         except Exception:
@@ -360,12 +362,56 @@ def _elements_from_strengths(item) -> str | None:
     return None
 
 
+# ── 상권 문단 (상권을 연결한 보고서의 최종 의견 첫 문단) ──
+# 괴리가 큰 순(최우선 → 검토 필요 → 보완) 상위 3건을 계산된 값 그대로 문장으로 옮긴다. 숫자는 비교 행·재산정 결과에 있는 것만 쓴다.
+AREA_GAP_MAX = 3
+_GRADE_RANK = {"적합": 0, "보완": 1, "검토 필요": 2, "최우선": 3}
+
+
+def _area_gap_sentence(row: dict, recalc: dict | None) -> str | None:
+    key, a, p, g = row.get("key"), row.get("analysisValue") or "", row.get("planValue") or "", row.get("gapText") or ""
+    flags = row.get("flags") or []
+    if key == "avgMonthlySales":
+        text = f"기획서 월 예상 매출 {p}은 상권 점포당 평균 {a}의 {g.split(' (')[0]}예요."
+        return text + (f" 상권 평균으로 다시 계산하면 {recalc['summary']}예요." if recalc else "")
+    if key == "mainAge":
+        return f"주 고객 연령이 상권 상위 연령대와 {g.replace('겹침 ', '')}만 겹쳐요."
+    if key == "peakTime":
+        return "비중이 가장 큰 고객의 방문 시간대가 상권 매출 상위 시간대와 달라요."
+    if key == "topWeekday":
+        return "쉬는 요일이 상권에서 매출이 가장 높은 요일과 겹쳐요." if "closed_on_top_day" in flags else f"요일별 방문객 비중이 상권과 달라요({g})."
+    if key in ("sameStoreCount", "citedStat"):
+        return "기획서가 인용한 상권 수치가 현재 값과 달라요." if key == "citedStat" or "인용값 불일치" in g else "상권의 폐업 흐름에 대한 대응이 기획서에 없어요."
+    return None
+
+
+def build_area_paragraph(area_comparison) -> str | None:
+    rows = [r for r in (area_comparison or {}).get("rows") or [] if isinstance(r, dict) and r.get("grade")]
+    if not rows:
+        return None
+    recalc = area_comparison.get("recalc")
+    fit = area_comparison.get("fit") or {}
+    gaps = sorted((r for r in rows if _GRADE_RANK.get(r["grade"], 0) >= 1),
+                  key=lambda r: (-_GRADE_RANK[r["grade"]], -abs(float(r.get("diffRate") or 0))))
+    head = f"상권 기준으로 보면 상권 적합도는 {fit['score']}점이에요." if fit.get("score") is not None else "상권 기준으로 보면"
+    sentences, shown_recalc = [], False
+    for r in gaps[:AREA_GAP_MAX]:
+        s = _area_gap_sentence(r, recalc if not shown_recalc else None)
+        if s:
+            sentences.append(s)
+            shown_recalc = shown_recalc or r.get("key") == "avgMonthlySales"
+    if not sentences:
+        return f"{head} 기획서가 상권 값과 크게 어긋나는 곳은 없어요."
+    return f"{head} " + " ".join(sentences)
+
+
 def build_opinion_draft(result, plan_text: str, area_comparison, finance_fit) -> str:
     picked = pick_advice(collect_candidates(result, plan_text, area_comparison, finance_fit))
-    draft = _compose(result, picked)
+    area_par = build_area_paragraph(area_comparison)
+    draft = _compose(result, picked, area_par)
     while len(draft) > MAX_DRAFT_LEN and len(picked) > 2:   # 400~600자 안팎: 길면 가장 덜 급한 제안부터 뺀다
         picked = picked[:-1]
-        draft = _compose(result, picked)
+        draft = _compose(result, picked, area_par)
     return draft
 
 
@@ -383,13 +429,15 @@ def _budget_facts(picked: list[Candidate]) -> list[list[str]]:
     return out
 
 
-def _compose(result, picked: list[Candidate]) -> str:
+def _compose(result, picked: list[Candidate], area_paragraph: str | None = None) -> str:
     strong = strong_items(result)
     paragraphs: list[str] = []
 
-    # ① 한 줄 결론: 가장 큰 강점 하나 + 가장 큰 약점 하나
+    # ① 한 줄 결론: 가장 큰 강점 하나 + 가장 큰 약점 하나 (상권을 연결했으면 상권 괴리 문단이 첫 문단이라 생략)
     best = strong[0] if strong else None
-    if picked:
+    if area_paragraph:
+        paragraphs.append(area_paragraph)
+    elif picked:
         weak = picked[0].headline
         if best:
             paragraphs.append(f"이 기획서는 {_josa(ITEM_LABELS[best.item_key], '이', '가')} 가장 탄탄하지만, "
@@ -462,11 +510,21 @@ def build_opinion_materials(result, plan_text: str, area_comparison, finance_fit
     flagged = _area_candidates(area_comparison)
     if area_comparison is None:
         lines.append("- 상권 분석을 연결하지 않음")
+    fit = (area_comparison or {}).get("fit") or {}
+    if fit.get("score") is not None:
+        lines.append(f"- 상권 적합도 {fit['score']}점 ({fit.get('formula')})")
+    recalc = (area_comparison or {}).get("recalc")
+    if recalc:
+        lines.append(f"- 상권 평균 기준 재산정: {recalc.get('summary')} ({recalc.get('profitFormula')})")
     for row in (area_comparison or {}).get("rows") or []:
+        if row.get("grade"):   # 계산된 비교 결과 (괴리·판정은 코드가 정함)
+            lines.append(f"- {row.get('label')}({row.get('basis') or '-'}): 상권 {row.get('analysisValue') or '-'} / 기획서 {row.get('planValue') or '-'} "
+                         f"/ 괴리 {row.get('gapText') or '-'} / 판정 {row.get('grade')}")
+            continue
         got = _area_advice(row)
         if got:
             lines.append(f"- {row.get('label')}: 상권 {row.get('analysisValue') or '-'} / 기획서 {row.get('planValue') or '-'} → {got[0]}")
-    if area_comparison is not None and not flagged:
+    if area_comparison is not None and not flagged and not fit:
         lines.append("- 검토 필요한 차이 없음")
     lines += ["", "[5번 개선 제안 (우선순위 순)]"]
     for s in result.llm.suggestions:
@@ -490,12 +548,11 @@ def build_opinion_materials(result, plan_text: str, area_comparison, finance_fit
 # 상권 연결 여부 문장 (연결 O/X 보고서의 최종 의견이 거의 같아 보이지 않게 반드시 한 문장을 넣는다)
 # ─────────────────────────────────────────
 AREA_ON_SENTENCE = "상권 비교 결과도 함께 반영했어요."
-AREA_OFF_SENTENCE = ("상권 분석을 연결하지 않아 상권 기준 의견은 포함하지 않았어요. "
-                     "연결하면 주 연령대·매출 규모 같은 시장 기준 의견도 받을 수 있어요.")
+AREA_OFF_SENTENCE = "이 의견은 기획서 내용을 기준으로 정리했어요."
 
 
 def add_area_scope_to_opinion(opinion: str, connected: bool) -> str:
-    """연결 O: 맨 끝에 "상권 비교 결과도 함께 반영했어요." / 연결 X: 마지막 문단 앞에 상권 기준 의견 미포함 안내.
+    """연결 O: 맨 끝에 "상권 비교 결과도 함께 반영했어요." / 연결 X: 마지막 문단 앞에 기획서 기준 안내(연결을 권하는 말은 쓰지 않는다).
     이미 들어 있으면 다시 넣지 않는다."""
     text = (opinion or "").strip()
     if not text:
@@ -504,6 +561,6 @@ def add_area_scope_to_opinion(opinion: str, connected: bool) -> str:
     if connected:
         if AREA_ON_SENTENCE not in text:
             paragraphs[-1] = f"{paragraphs[-1].rstrip()} {AREA_ON_SENTENCE}"
-    elif "상권 분석을 연결하지 않아" not in text:
+    elif "기획서 내용을 기준으로 정리했어요" not in text:
         paragraphs.insert(max(len(paragraphs) - 1, 0), AREA_OFF_SENTENCE)
     return "\n\n".join(paragraphs)

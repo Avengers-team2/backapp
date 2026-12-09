@@ -72,6 +72,10 @@ class FinanceRaw(BaseModel):
         default=None,
         description="기획서에 적힌 창업 비용 합계(원). 직접 더하지 말고 원문 값 그대로, 없으면 null",
     )
+    startup_row_count: int | None = Field(
+        default=None,
+        description="시스템이 채우는 값. 항상 null로 둘 것",
+    )
     funding: list[CostItem] = Field(
         default_factory=list,
         description="자금 조달 항목들 (자기자본, 대출 등). 없으면 빈 리스트",
@@ -190,7 +194,7 @@ class ReportAiLlmOutput(BaseModel):
 # ─────────────────────────────────────────
 
 Grade = Literal["우수", "보통", "미흡", "매우 미흡"]   # 항목 등급·종합 등급 공통 (희수와 합의 확정)
-CheckResult = Literal["일치", "불일치", "근거 누락"]
+CheckResult = Literal["일치", "불일치", "근거 누락", "검산 불가"]   # 검산 불가: 표를 다 읽지 못해 계산할 수 없음 (감점하지 않음)
 
 
 class ItemGrade(BaseModel):

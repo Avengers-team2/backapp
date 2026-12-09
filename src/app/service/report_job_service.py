@@ -26,13 +26,15 @@ from app.service.report_ai_service import MODEL_VERSION, PRIORITY_ORDER, analyze
 from app.service.report_narrative_service import write_final_opinion
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.schema.report_ai_schema import Suggestion
-from app.util.report_area_compare_util import build_area_suggestions, build_detail_comparison, format_quarter
+from app.util.report_area_compare_util import build_area_suggestions, format_quarter
+from app.util.report_area_rows_util import assemble_comparison, build_area_detail
 from app.util.report_final_opinion_util import add_area_scope_to_opinion
 from app.util.report_analysis_util import analysis_summary, industry_name
+from app.util.report_area_source_util import check_comparable
 from app.util.report_area_util import ensure_log_output, judge_area
 from app.util.report_pdf_util import build_report_pdf
 from app.util.report_finance_fit_util import build_finance_fit
-from app.util.report_score_util import apply_finance_cap
+from app.util.report_score_util import apply_area_adjustment, apply_finance_cap, apply_verification_caps
 from app.util.report_text_util import extract_report_text, has_enough_text
 from app.util.trdar_util import find_trdar
 
@@ -110,6 +112,17 @@ class ReportJobService:
 
         log.info("[검토 시작] job=%s analysis_id=%s force=%s", report_job_id, analysis_id, force)
         notices: list[str] = []
+        # 매출 데이터가 없는 상권은 비교(B 양식)를 만들 수 없다. 연결하지 않고 '기획서만 검토'와 같게 진행한다.
+        # (지역·업종 불일치 확인도 연결을 전제로 하므로 건너뛴다. 없는 분석은 아래에서 그대로 404)
+        if analysis_id is not None:
+            linked = await self.analysis_repo.get_owned(analysis_id, user_id)
+            if linked is not None:
+                summary = analysis_summary(*linked)
+                comparable, reason = check_comparable(linked[0], summary["region_detail"], summary["industry_name"])
+                if not comparable:
+                    log.info("[검토 시작] 비교할 수 없는 상권이라 연결 없이 진행 job=%s analysis_id=%s 사유=%s",
+                             report_job_id, analysis_id, reason)
+                    analysis_id = None
         if analysis_id is not None:
             notices = await self._check_linked_analysis(user_id, job, analysis_id, force)
             # 불일치 검사를 통과했으니 어떤 상권 분석과 연결했는지 저장한다. (결과 화면의 상권 비교용)
@@ -137,14 +150,19 @@ class ReportJobService:
     # 2-2. 연결할 상권 분석 목록 (최신순)
     async def get_analysis_options(self, user_id: int) -> list[ReportAnalysisOptionDTO]:
         rows = await self.analysis_repo.list_by_user(user_id, ANALYSIS_OPTION_LIMIT)
-        return [
-            ReportAnalysisOptionDTO(
+        options = []
+        for analysis, inp in rows:
+            summary = analysis_summary(analysis, inp)
+            # 상권 비교에 쓰는 이름은 검토 결과(build_area_comparison)와 같은 값으로 판정한다
+            comparable, reason = check_comparable(analysis, summary["region_detail"], summary["industry_name"])
+            options.append(ReportAnalysisOptionDTO(
                 analysis_id=analysis.analysis_id,
                 created_at=analysis.analysis_created_at,
-                **analysis_summary(analysis, inp),
-            )
-            for analysis, inp in rows
-        ]
+                comparable=comparable,
+                not_comparable_reason=reason,
+                **summary,
+            ))
+        return options
 
     # 연결한 상권 분석이 본인 것인지 확인하고 기획서와 비교한다.
     # 막아야 하면 AreaMismatch, 아니면 화면에 알릴 안내 문구 목록을 돌려준다. (force면 막기 판단만 건너뜀)
@@ -272,10 +290,20 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             #  (PDF 에 두 값이 들어가야 해서 PDF 보다 먼저 계산한다)
             await repo.update_status(report_job_id, ReportStatus.SUMMARIZING)
             result = apply_finance_cap(result)   # 재무 불일치 시 수익성 최대 '보통' (합의 기준)
+            result = apply_verification_caps(result, text)   # 5단계(100점)는 수익성·위험 관리 검증을 통과해야 받는다
             result_json = result.model_dump(mode="json")
             # 연결한 상권 분석이 있으면 상권 비교를 같이 저장한다. (실패해도 검토는 계속, 없으면 None)
-            area_comparison = await build_area_comparison(db, job, text)
+            area_comparison = await build_area_comparison(db, job, text, result.llm.finance)
             result_json["area_comparison"] = area_comparison
+            # 상권 비교 결과를 항목 점수에 반영한 '상권 반영 점수' (완성도 점수·등급은 그대로). 감점 사유는 항목의 '보완할 점'에 더해진다.
+            area_adjustment = None
+            if area_comparison:
+                try:
+                    area_adjustment = apply_area_adjustment(result, area_comparison)
+                    result_json["llm"]["items"] = [i.model_dump(mode="json") for i in result.llm.items]
+                except Exception:
+                    traceback.print_exc()
+            result_json["area_adjustment"] = area_adjustment
             # 재무 점검의 내용 기준 적합성 (기획서 글이 필요해서 검토 때 계산해 둔다. 실패해도 검토는 계속, 값은 None)
             finance_fit = None
             try:
@@ -286,9 +314,11 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             # 상권을 연결했으면 상권 비교의 보완점(우선순위 높은 2~3개)을 개선 제안에 '보통'으로 더한다 ([상권] 태그). 연결 안 했으면 그대로.
             if area_comparison:
                 try:
-                    extra = [Suggestion(**s) for s in build_area_suggestions(area_comparison.get("rows") or [])]
+                    extra = [Suggestion(**s) for s in build_area_suggestions(area_comparison.get("rows") or [], recalc=area_comparison.get("recalc"))]
                     if extra:
-                        result.llm.suggestions = sorted(result.llm.suggestions + extra, key=lambda s: PRIORITY_ORDER[s.priority])
+                        # 같은 우선순위 안에서는 [상권] 제안이 위로 오게 한다
+                        result.llm.suggestions = sorted(result.llm.suggestions + extra,
+                                                        key=lambda s: (PRIORITY_ORDER[s.priority], not s.problem.startswith("[상권]")))
                         result_json["llm"]["suggestions"] = [s.model_dump(mode="json") for s in result.llm.suggestions]
                 except Exception:
                     traceback.print_exc()
@@ -312,7 +342,7 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
             data_quarter, predict_quarter = await area_quarters(db, job) if area_comparison else (None, None)
             export_key = await save_report_pdf(
                 s3_service, result, job.report_job_file_name,
-                finance_fit=finance_fit, area_comparison=area_comparison,
+                finance_fit=finance_fit, area_comparison=area_comparison, area_adjustment=area_adjustment,
                 data_source=AREA_DATA_SOURCE, data_quarter=data_quarter, predict_quarter=predict_quarter,
             )
             await export_repo.create_export(report_job_id, export_key, result_json)
@@ -333,7 +363,7 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
 # 연결한 상권 분석과 기획서를 비교한 값 (areaComparison). 연결 안 했거나 실패하면 None
 #  - 필수 조건(지역·업종) 2줄: 검토 시작 때 쓴 judge_area 판단을 다시 써서 만든다 (글자 비교만 해서 Gemini는 쓰지 않음)
 #  - 상세 조건: util/report_area_compare_util.build_detail_comparison (팀장님 작성 예정, 지금은 빈 값)
-async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
+async def build_area_comparison(db, job: ReportJob, text: str, finance=None) -> dict | None:
     if job.report_job_analysis_id is None:
         return None
     try:
@@ -369,13 +399,12 @@ async def build_area_comparison(db, job: ReportJob, text: str) -> dict | None:
                          judgment.plan_industry, judgment.industry_mismatch),
         ]
 
-        detail_rows, highlights, insight = build_detail_comparison(text, analysis, inp)
-        comparison = AreaComparison(
-            rows=rows + list(detail_rows),
-            highlights=list(highlights),
-            insight=AreaCompareInsight(**insight) if insight else None,
-            detail_ready=len(detail_rows) >= 1,
-        )
+        built = build_area_detail(text, analysis, area["name"] if area else None, industry_name(inp.input_industry_small), finance)
+        if built["reason"]:
+            # 필수 필드가 없으면 상권 기반 보고서(B)를 만들지 않고 미연결(A) 양식으로 둔다
+            print(f"[REPORT_AREA] 상권 비교 생략(A 양식으로 폴백): {built['reason']}")
+            return None
+        comparison = assemble_comparison(rows, built)
         return comparison.model_dump(mode="json", by_alias=True)
     except Exception:
         traceback.print_exc()   # 상권 비교가 실패해도 검토 전체는 실패시키지 않는다
@@ -409,12 +438,12 @@ async def area_data_quarter(db, job: ReportJob) -> str | None:
 # 검토 결과로 보고서 PDF를 만들어 S3에 올리고, 저장된 S3 경로(key)를 돌려준다.
 #  finance_fit · area_comparison · data_source · data_quarter 는 보고서 PDF 의 재무 적합성·상권 비교·한계 안내용 (없으면 None)
 async def save_report_pdf(s3_service: S3Service, result, source_file_name: str,
-                          finance_fit=None, area_comparison=None,
+                          finance_fit=None, area_comparison=None, area_adjustment=None,
                           data_source: str | None = None, data_quarter: str | None = None,
                           predict_quarter: str | None = None) -> str:
     pdf_bytes = await asyncio.to_thread(
         build_report_pdf, result, source_file_name,
-        finance_fit=finance_fit, area_comparison=area_comparison,
+        finance_fit=finance_fit, area_comparison=area_comparison, area_adjustment=area_adjustment,
         data_source=data_source, data_quarter=data_quarter, predict_quarter=predict_quarter,
     )
 

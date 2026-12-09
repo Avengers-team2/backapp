@@ -60,6 +60,8 @@ class ReportAnalysisOptionDTO(BaseModel):
     industry_name: str                  # 예: "양식음식점"
     score: float | None = None          # 종합 점수 (소수점 그대로, 없으면 null)
     created_at: datetime | None = None
+    comparable: bool = True             # 기획서와 상권 비교(B 양식)를 만들 수 있는지 (매출·점포 수 등 필수 값이 있는지)
+    not_comparable_reason: str | None = None   # comparable=false 일 때 사유 (예: "이 업종의 매출 데이터 없음")
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
