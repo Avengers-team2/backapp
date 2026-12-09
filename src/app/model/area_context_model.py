@@ -25,7 +25,6 @@ class AreaContextStat(Base):
     dong_rent: Mapped[float | None] = mapped_column(Numeric(18, 2), nullable=True)  # 행정동 임대료 (단위 확인 전)
     area_m2: Mapped[float] = mapped_column(Numeric(18, 2), nullable=False)        # 상권 영역 면적
     store_count: Mapped[int] = mapped_column(Integer, nullable=False)             # 점포 수
-    similar_store_count: Mapped[int] = mapped_column(Integer, nullable=False)     # 유사 업종 점포 수
     change_indicator: Mapped[str | None] = mapped_column(String(20), nullable=True)  # 상권 변화 지표
     operate_months: Mapped[float | None] = mapped_column(Numeric(8, 2), nullable=True)  # 운영 영업 개월 평균
     close_months: Mapped[float | None] = mapped_column(Numeric(8, 2), nullable=True)    # 폐업 영업 개월 평균

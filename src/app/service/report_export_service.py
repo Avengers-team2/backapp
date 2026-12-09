@@ -247,6 +247,23 @@ class ReportExportService:
         except Exception:
             return None
 
+    # 원본 파일 바이트 (본인 확인만, COMPLETED 여부는 따지지 않음). 브라우저 DOCX 미리보기용
+    async def get_original_file(self, user_id: int, report_job_id: int) -> tuple[bytes, str]:
+        job = await self.report_job_repo.get_by_id(report_job_id)
+
+        if job is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "검토 요청을 찾을 수 없습니다.")
+        if job.user_id != user_id:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "본인의 검토 요청만 볼 수 있습니다.")
+
+        try:
+            obj = await self.s3_service.s3_client.get_object(Bucket=AWS_S3_BUCKET, Key=job.report_job_file_path)
+            content = await obj["Body"].read()
+        except Exception:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "원본 파일을 찾을 수 없습니다.")
+
+        return content, job.report_job_file_type
+
     # 본인 요청인지, 검토가 끝났는지 확인 (다운로드·결과 조회에서 같이 사용, 안내 문구만 다름)
     async def _get_completed_job(
         self,

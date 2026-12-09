@@ -1,5 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, Query, UploadFile, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.schema.common_schema import ApiResponseDTO
 from app.schema.report_job_schema import ReportStartRequestDTO
@@ -12,6 +12,14 @@ from app.service.report_job_service import (
 )
 
 router = APIRouter()
+
+ORIGINAL_CONTENT_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+}
 
 
 # 1. 기획서 업로드 (검토 요청 생성, status: PENDING)
@@ -208,4 +216,23 @@ async def get_report_analysis_options(
         success=True,
         message="상권 분석 목록 조회 성공",
         data=[o.model_dump(by_alias=True) for o in options]
+    )
+
+
+# 10. 원본 기획서 파일 (결과 화면 DOCX 미리보기용, 본인 요청이면 COMPLETED 여부와 상관없이 가능)
+@router.get(
+    "/jobs/{report_job_id}/original",
+    summary="원본 기획서 파일 조회"
+)
+async def get_report_original_file(
+    report_job_id: int,
+    user_claims: UserClaimDTO = Depends(get_current_user),
+    report_export_service: ReportExportService = Depends(get_report_export_service)
+):
+    content, file_type = await report_export_service.get_original_file(user_claims.user_id, report_job_id)
+
+    return StreamingResponse(
+        iter([content]),
+        media_type=ORIGINAL_CONTENT_TYPES.get(file_type, "application/octet-stream"),
+        headers={"Content-Disposition": "inline", "Content-Length": str(len(content))}
     )

@@ -43,7 +43,7 @@ MODEL_TAG = "model4_15"
 LIVE_DIR = APP_DIR / "data" / "analysis_result" / "live"
 
 # analysis 테이블에 저장하는 모델 버전 (30자 이내). 이 값이 다르면 옛 결과로 보고 다시 계산한다.
-MODEL_VERSION = "forecast-07c-v19"  # v19: 경쟁 점수 = 행정동 순위 점수와 점포당 유동인구 점수의 평균. v18:정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
+MODEL_VERSION = "forecast-07c-v20"  # v20: 정보판·점수는 최신 분기 줄만 사용 (분기 중복 제거), 다른 업종 폐업률도 계산값 사용. v19: 경쟁 점수 = 행정동 순위 점수와 점포당 유동인구 점수의 평균. v18:정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
 
 # 점수 구간 기준. 팀이 정하기 전까지 비워 둔다. (항목별 몇 % 이상이면 몇 점인지)
 SCORE_CRITERIA: dict = {}
@@ -410,7 +410,7 @@ def build_context(rows: list[dict], rights_rows: list[dict]) -> ContextData:
 @lru_cache(maxsize=1)
 def load_context() -> ContextData:
     """PostgreSQL 에서 한 번만 읽어 메모리에 둔다."""
-    from sqlalchemy import create_engine, select
+    from sqlalchemy import create_engine, func, select
 
     from app.infrastructure.postgresql import POSTGRESQL_DATABASE_URL
     from app.model.area_context_model import AreaContextStat, RightsPremiumStat
@@ -419,9 +419,13 @@ def load_context() -> ContextData:
     engine = create_engine(POSTGRESQL_DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg"))
     try:
         with engine.connect() as conn:
-            rows = [dict(row._mapping) for row in conn.execute(select(AreaContextStat))]
+            # 최신 분기 줄만 읽는다 (분기마다 한 줄이라 전부 읽으면 같은 상권이 여러 번 들어간다)
+            latest = conn.execute(select(func.max(AreaContextStat.base_quarter))).scalar()
+            rows = [dict(row._mapping) for row in conn.execute(
+                select(AreaContextStat).where(AreaContextStat.base_quarter == latest))] if latest else []
             rights = [dict(row._mapping) for row in conn.execute(select(RightsPremiumStat))]
-            industry_stats = [dict(row._mapping) for row in conn.execute(select(AreaIndustryStat))]
+            industry_stats = [dict(row._mapping) for row in conn.execute(
+                select(AreaIndustryStat).where(AreaIndustryStat.base_quarter == latest))] if latest else []
     finally:
         engine.dispose()
 
@@ -454,7 +458,7 @@ def load_context() -> ContextData:
 @lru_cache(maxsize=1)
 def load_model_features() -> dict[tuple[str, str, str], dict[str, float]]:
     """모델 입력 상권 특성 6개: (기준 분기, 상권 코드, 소분류 코드) -> 값. area_industry_stat 행 그대로 쓴다."""
-    from sqlalchemy import create_engine, select
+    from sqlalchemy import create_engine, func, select
 
     from app.infrastructure.postgresql import POSTGRESQL_DATABASE_URL
     from app.model.area_industry_stat_model import AreaIndustryStat
@@ -462,7 +466,12 @@ def load_model_features() -> dict[tuple[str, str, str], dict[str, float]]:
     engine = create_engine(POSTGRESQL_DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg"))
     try:
         with engine.connect() as conn:
-            rows = [dict(row._mapping) for row in conn.execute(select(AreaIndustryStat))]
+            # 예측은 최신 분기 행만 쓰므로, 최신 분기만 DB에서 가져온다 (값은 같고 메모리만 줄어든다)
+            latest = conn.execute(select(func.max(AreaIndustryStat.base_quarter))).scalar()
+            if latest is None:
+                return {}
+            rows = [dict(row._mapping) for row in conn.execute(
+                select(AreaIndustryStat).where(AreaIndustryStat.base_quarter == latest))]
     finally:
         engine.dispose()
 
@@ -974,7 +983,7 @@ def _other_industries(area_rows: list[dict], my_code: str) -> dict | None:
         "industryName": label_by_code(row["industry_code"]),
         "sales": _profile(row).get("매출"),
         "storeCount": row["store_count"],
-        "closeRate": _profile(row).get("폐업률"),
+        "closeRate": row.get("close_rate_calc"),
     } for row in others[:OTHER_TOP_N]]
     return {"basis": "sales", "items": items}
 

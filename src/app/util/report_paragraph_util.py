@@ -144,3 +144,16 @@ def split_report_paragraphs(text: str) -> list[tuple[int | None, str, str]]:
         result.append((page, section, para))
 
     return result
+
+
+def split_finance_paragraphs(text: str) -> list[tuple[int | None, str, str]]:
+    """재무 규칙 추출용 문단 목록 (split_report_paragraphs 와 같은 모양).
+    쪽 표시가 있는 PDF 는 기존 방식 그대로. DOCX·이미지처럼 쪽 표시가 없는 글은 PDF 와 같은 방식(split_pdf_text)으로 잘라서
+    "권리금 500만 원" 같은 20자 미만 표 행이 버려지지 않게 하고, "5-1. 창업 비용" 같은 제목을 구역(section)으로 쓴다.
+    (문단 분류 모델 입력은 바꾸지 않는다. 재무 추출에서만 쓴다.)"""
+    from app.util.report_finance_extract_util import mark_finance_subtables   # 표 제목("창업 비용 항목 금액")을 구역 제목으로
+
+    text = mark_finance_subtables(text)
+    if text.startswith("[p."):
+        return split_report_paragraphs(text)
+    return [(None, section, para) for section, para in split_pdf_text(text)]

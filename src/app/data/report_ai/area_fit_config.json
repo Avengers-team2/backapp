@@ -1,0 +1,124 @@
+{
+  "_설명": "상권 비교 판정 임계값과 상권 적합도 점수·항목 감점 기준. 팀이 조정할 수 있다. 값을 바꾸면 report_area_metrics_util 이 다시 읽는다(서버 재시작 필요).",
+  "sales_multiple": {
+    "fit_max": 1.2,
+    "supplement_max": 1.5,
+    "critical_min": 2.0
+  },
+  "age_overlap": {
+    "fit_min": 0.5,
+    "supplement_min": 0.3
+  },
+  "weekend_share_gap_pp": 15,
+  "close_rate_warn": 0.05,
+  "share_sum": {
+    "min": 0.98,
+    "max": 1.02
+  },
+  "max_unknown_share": 0.1,
+  "age_share_tolerance_pp": 2,
+  "top_n_bands": 2,
+  "time_keywords": [
+    {
+      "pattern": "점심\\s*(?:직)?후|오후|티타임|간식",
+      "bands": [
+        "14~17"
+      ]
+    },
+    {
+      "pattern": "점심|런치|브런치",
+      "bands": [
+        "11~14"
+      ]
+    },
+    {
+      "pattern": "아침|오전|출근",
+      "bands": [
+        "06~11"
+      ]
+    },
+    {
+      "pattern": "저녁|퇴근|디너",
+      "bands": [
+        "17~21"
+      ]
+    },
+    {
+      "pattern": "야간|심야|밤",
+      "bands": [
+        "21~24"
+      ]
+    },
+    {
+      "pattern": "새벽",
+      "bands": [
+        "00~06"
+      ]
+    }
+  ],
+  "fit_score": {
+    "grade_points": {
+      "적합": 100,
+      "보완": 60,
+      "검토 필요": 30,
+      "최우선": 0
+    },
+    "weights": {
+      "avgMonthlySales": 40,
+      "mainAge": 20,
+      "peakTime": 15,
+      "topWeekday": 15,
+      "sameStoreCount": 10
+    }
+  },
+  "item_deduction": [
+    {
+      "item": "business_model_profit",
+      "row": "avgMonthlySales",
+      "grades": [
+        "검토 필요"
+      ],
+      "steps": 1
+    },
+    {
+      "item": "business_model_profit",
+      "row": "avgMonthlySales",
+      "grades": [
+        "최우선"
+      ],
+      "steps": 2
+    },
+    {
+      "item": "market_customer",
+      "row": "mainAge",
+      "grades": [
+        "검토 필요",
+        "최우선"
+      ],
+      "steps": 1
+    },
+    {
+      "item": "market_customer",
+      "row": "peakTime",
+      "grades": [
+        "보완",
+        "검토 필요",
+        "최우선"
+      ],
+      "steps": 1
+    },
+    {
+      "item": "operation_plan",
+      "row": "topWeekday",
+      "flag": "closed_on_top_day",
+      "steps": 1
+    },
+    {
+      "item": "risk_management",
+      "row": "sameStoreCount",
+      "flag": "close_no_response",
+      "steps": 1
+    }
+  ],
+  "_항목감점_설명": "grades 또는 flag 에 맞는 상권 비교 행이 있으면 해당 항목 점수(1~5단계)를 steps 단계 낮춘다. 한 항목에 여러 규칙이 맞으면 가장 큰 값 하나만 쓰고 1단계 아래로는 내리지 않는다. 완성도 점수·등급은 바꾸지 않고 '상권 반영 점수'를 따로 보여 준다."
+}

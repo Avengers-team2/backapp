@@ -31,3 +31,19 @@ def is_specific(text: str) -> bool:
     cleaned = AGE_GROUP_PATTERN.sub("", cleaned)
     # 2) "숫자 + 단위"가 있으면 구체적
     return NUM_UNIT_PATTERN.search(cleaned) is not None
+
+
+def numeric_tokens(text: str) -> list[str]:
+    """문장 속 '숫자 + 단위' 조각 목록 (예: ["4,500원", "130명", "35%"]). is_specific 과 같은 기준이라 이름 속 숫자·나이대는 빠진다."""
+    cleaned = AGE_GROUP_PATTERN.sub("", NAME_NUMBER_PATTERN.sub("", text or ""))
+    out: list[str] = []
+    for m in NUM_UNIT_PATTERN.finditer(cleaned):
+        token = re.sub(r"\s+", " ", m.group(0)).strip()
+        if token not in out:
+            out.append(token)
+    return out
+
+
+def has_numeric_evidence(text: str) -> bool:
+    """"수치 근거가 있습니다"라고 쓸 수 있는 인용인가: 아라비아 숫자 + 단위(원·명·%·종 등)가 인용 안에 실제로 있어야 한다."""
+    return bool(numeric_tokens(text))

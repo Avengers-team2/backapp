@@ -1,5 +1,7 @@
 import re
 
+from app.util.report_specificity_util import NUM_UNIT_PATTERN, has_numeric_evidence, is_specific
+
 # 문단 분류 모델 모드(REVIEW_MODE=model)에서 Gemini 없이 검토 보고서 문구를 규칙으로 만든다.
 # - 항목별 잘된 점 / 보완할 점, 핵심 강점, 총평, 최종 의견
 # - 키워드 규칙이라 완벽하지 않지만, 같은 기획서면 항상 같은 결과가 나온다.
@@ -64,11 +66,34 @@ def _snippet(text: str) -> str:
     return first if len(first) <= SNIPPET_LEN else first[:SNIPPET_LEN] + "…"
 
 
+def _numeric_snippet(text: str) -> str | None:
+    """'수치 근거' 인용: 숫자 + 단위가 들어 있는 첫 문장을 SNIPPET_LEN 안으로 자른다. 숫자가 잘려 나가지 않게 숫자 주변을 남긴다. 숫자가 없으면 None."""
+    text = re.sub(r"^[◾•\-\s]+", "", text.strip())
+    for sentence in re.split(r"(?<=[.다])\s", text):
+        if not is_specific(sentence):
+            continue
+        if len(sentence) <= SNIPPET_LEN:
+            return sentence
+        m = NUM_UNIT_PATTERN.search(sentence)
+        start = max(0, min(m.start() - 20, len(sentence) - SNIPPET_LEN)) if m else 0
+        cut = sentence[start:start + SNIPPET_LEN]
+        snippet = ("…" if start else "") + cut + "…"
+        return snippet if has_numeric_evidence(snippet) else None
+    return None
+
+
 def build_item_strengths(item_key: str, matched_texts: list[str], specific_texts: list[str],
                          evidence_text: str | None = None) -> list[str]:
-    # 1) 구체적 문단을 최대 2개 인용 (원문 근거로 이미 보여준 문단은 빼고)
+    # 1) 구체적 문단을 최대 2개 인용 (원문 근거로 이미 보여준 문단은 빼고).
+    #    "수치 근거가 있습니다"는 인용 문장에 숫자 + 단위가 실제로 있을 때만 쓴다.
     others = [t for t in specific_texts if t != evidence_text]
-    strengths = [f"수치 근거가 있습니다: “{_snippet(t)}”" for t in others[:2]]
+    strengths = []
+    for t in others:
+        snippet = _numeric_snippet(t)
+        if snippet:
+            strengths.append(f"수치 근거가 있습니다: “{snippet}”")
+        if len(strengths) >= 2:
+            break
     # 2) 체크리스트에서 갖춘 요소
     present, _ = check_elements(item_key, matched_texts)
     if present:

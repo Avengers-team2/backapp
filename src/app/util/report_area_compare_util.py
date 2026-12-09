@@ -2,6 +2,7 @@ import re
 
 from app.schema.report_compare_schema import AreaCompareHighlight, AreaCompareRow
 from app.util.report_finance_fit_util import quote_josa   # 인용문 뒤 이라고/라고
+from app.util.report_plan_section_util import mapped_check   # 근거 점검: 섹션 매핑 설정
 from app.util.report_area_indicator_util import _main_customer, _peak_hour   # 상권 쪽 표시값 계산 재사용 (읽기 전용)
 
 # 상세 조건 비교 (group="detail"). 기획서 글에서 값을 규칙(정규식)으로 뽑아 저장된 상권 분석 값과 맞춰 본다.
@@ -350,9 +351,10 @@ BASIS_RULES: dict[str, list[tuple[str, object, str]]] = {
         ("가격 조사 근거", _has(r"조사|직접|출처|평균\s*[\d,]+\s*원"), "객단가를 정한 가격 조사 내용을"),
     ],
 }
+BASIS_RULES["sameStoreCount"] += BASIS_RULES.pop("openCloseRate")   # 경쟁·개폐업 행 하나로 합침 (2026-12)
 # fix 둘째 문장에서 '무엇을 확인하지 못했는지'
 BASIS_PURPOSE = {
-    "avgMonthlySales": "예상 매출의 산출 근거", "sameStoreCount": "동종 점포 수의 근거", "mainAge": "주 연령대의 근거",
+    "avgMonthlySales": "예상 매출의 산출 근거", "sameStoreCount": "경쟁·폐업 대응의 근거", "mainAge": "주 연령대의 근거",
     "topWeekday": "요일별 운영 계획의 근거", "openCloseRate": "폐업 대응 기준", "avgRent": "임대료 조건", "avgTicket": "객단가의 근거",
 }
 # 기획서에서 상권 값 없이 점검만 하는 항목 (상권 쪽 값이 저장돼 있지 않아 verdict 는 NO_DATA)
@@ -375,16 +377,23 @@ def _plan_only_row(key: str, text: str) -> dict:
     return dict(key=key, label=label, analysis_value="", analysis_note="상권 데이터에 값이 없어 기획서 근거만 점검",
                 plan_value=value, plan_quote=_clip(quote), verdict="NO_DATA" if value else "MISSING_IN_PLAN")
 
-def _fix_text(r: dict, missing: list[str], asks: list[str]) -> str:
+def _fix_text(r: dict, missing: list[str], asks: list[str], checked: dict | None = None) -> str:
     # 기획서 원문 인용은 표의 '원문:' 줄에 이미 있으므로 여기서는 되풀이하지 않는다
-    if r.get("verdict") == "NO_DATA":
+    if r.get("fix"):
+        first = ""   # 값 비교로 이미 만든 수정 방법이 있으면 상권 값 안내를 되풀이하지 않는다
+    elif r.get("verdict") == "NO_DATA":
         first = f"상권 데이터의 {_josa(r['label'], '은', '는')} 보유한 데이터로 확인할 수 없습니다."
     elif r.get("analysis_number") is not None:
         first = f"상권 데이터의 값은 {r['analysis_value']}입니다."
     else:
         first = ""
     names = ", ".join(missing[:-1] + [_josa(missing[-1], "이", "가")]) if len(missing) > 1 else _josa(missing[0], "이", "가")
-    second = f"{names} 없어 {_josa(BASIS_PURPOSE.get(r['key'], '판단 근거'), '을', '를')} 확인하지 못했습니다."
+    # 어디를 확인했는지 같이 보여 준다 ("3-2, 2-3 확인 결과 없음")
+    places = list(dict.fromkeys(w for n in missing for w in (checked or {}).get(n, "").split(", ") if w))
+    if len(places) > 1 and "기획서 전체" in places:
+        places.remove("기획서 전체")   # 섹션을 확인한 항목이 하나라도 있으면 그 섹션 이름만 보여 준다
+    where = f" ({', '.join(places)} 확인 결과 없음)" if places else ""
+    second = f"{names} 없어 {_josa(BASIS_PURPOSE.get(r['key'], '판단 근거'), '을', '를')} 확인하지 못했습니다.{where}"
     soft = r.get("verdict") == "MATCH"   # 숫자는 맞고 근거만 빠진 경우는 '보완하면 좋은 점' 톤
     tail = "어 두면 더 좋아요." if soft else "어 주세요."
     third = ("고, ".join(a + " 적" for a in asks) + tail) if len(asks) <= 2 else ("빠진 항목을 기획서에 적어 두면 더 좋아요." if soft else "빠진 항목을 기획서에 적어 주세요.")
@@ -394,11 +403,22 @@ def _apply_basis(r: dict, text: str) -> dict:
     rules = BASIS_RULES.get(r["key"])
     if not rules or r["verdict"] == "MISSING_IN_PLAN":
         return r
-    failed = [(n, a) for n, check, a in rules if not check(text)]
+    failed, checked = [], {}
+    for n, check, a in rules:
+        if check(text):
+            continue
+        found, where = mapped_check(n, text)   # 기존 규칙이 못 찾아도, 매핑된 섹션(표 포함)을 읽고 나서야 '없음'으로 본다
+        if found:
+            continue
+        failed.append((n, a))
+        checked[n] = where or "기획서 전체"
     if not failed:
         return r
     missing = [n for n, _ in failed]
-    r = {**r, "basis_missing": missing, "fix": _fix_text(r, missing, [a for _, a in failed])}
+    fix = _fix_text(r, missing, [a for _, a in failed], checked)
+    if r.get("fix"):   # 값 비교로 이미 만든 수정 방법이 있으면 근거 보완 문장을 뒤에 덧붙인다
+        fix = f"{r['fix']} {fix}"
+    r = {**r, "basis_missing": missing, "fix": fix}
     return r
 
 def build_detail_comparison(
@@ -465,38 +485,61 @@ AREA_TAG = "[상권] "
 _ASK_BY_NAME = {name: ask for rules in BASIS_RULES.values() for name, _, ask in rules}
 
 
-def build_area_suggestions(rows: list[dict], limit: int = 3) -> list[dict]:
-    """상권 비교 행(areaComparison.rows, camelCase dict) → [{priority, problem, action}] (우선순위는 모두 '보통')."""
-    order = {key: i for i, key in enumerate(AREA_SUGGESTION_ORDER)}
-    differ, missing_rows = [], []
+GRADE_RANK = {"적합": 0, "보완": 1, "검토 필요": 2, "최우선": 3}
+
+
+def _gap_size(r: dict) -> float:
+    """괴리 크기 (정렬용): 매출은 기획서가 상권보다 얼마나 큰지(%), 나머지는 0."""
+    try:
+        return abs(float(r.get("diffRate") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def build_area_suggestions(rows: list[dict], limit: int = 4, recalc: dict | None = None) -> list[dict]:
+    """상권 비교 행(areaComparison.rows, camelCase dict) → [{priority, problem, action}].
+    검토 필요 이상은 '높음', 보완·근거 보완은 '보통'. 판정이 높은 것·괴리가 큰 것부터. 매출 행에는 상권 평균 기준 재산정 결과를 넣는다."""
+    order = {key: i for i, key in enumerate(AREA_SUGGESTION_ORDER + ["peakTime", "citedStat"])}
+    graded, missing_rows = [], []
     for r in rows or []:
-        verdict, key = r.get("verdict"), r.get("key")
-        is_diff = verdict in ("DIFF", "BIG_DIFF") or (r.get("group") == "required" and r.get("result") == "DIFF")
-        missing = r.get("basisMissing") or []
-        if is_diff and r.get("analysisValue") and r.get("planValue"):
-            differ.append(r)
-        elif missing:
+        grade, key = r.get("grade"), r.get("key")
+        is_diff = r.get("group") == "required" and r.get("result") == "DIFF"
+        if grade in ("보완", "검토 필요", "최우선") and r.get("planValue"):
+            graded.append(r)
+        elif is_diff and r.get("analysisValue") and r.get("planValue"):
+            graded.append({**r, "grade": "검토 필요"})
+        elif r.get("basisMissing"):
             missing_rows.append(r)
-    differ.sort(key=lambda r: order.get(r.get("key"), 99))
+    graded.sort(key=lambda r: (-GRADE_RANK[r["grade"]], -_gap_size(r), order.get(r.get("key"), 99)))
     missing_rows.sort(key=lambda r: order.get(r.get("key"), 99))
 
     out = []
-    for r in differ + missing_rows:
-        label, a, p = r.get("label") or "", r.get("analysisValue") or "", r.get("planValue") or ""
-        missing = r.get("basisMissing") or []
-        if r in differ:
+    for r in graded + missing_rows:
+        label, a, p, gap = r.get("label") or "", r.get("analysisValue") or "", r.get("planValue") or "", r.get("gapText") or ""
+        grade = r.get("grade")
+        if r in graded:
+            priority = "높음" if grade in ("검토 필요", "최우선") else "보통"
             if r.get("key") == "avgMonthlySales":
-                problem = f"{AREA_TAG}예상 매출이 상권 점포당 평균보다 높음 (기획서 {p} / 상권 {a})"
-                action = "좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, 상권 평균보다 높게 잡은 이유를 한 줄로 적어 두세요."
+                problem = f"{AREA_TAG}예상 매출이 상권 점포당 평균의 {gap.split(' (')[0]} (기획서 {p} / 상권 {a})"
+                if recalc:
+                    action = (f"상권 평균 {recalc.get('salesText')} 기준 재산정 시 {recalc.get('summary')}예요. 매출 가정을 낮추거나, "
+                              "평균보다 높게 잡는 근거(좌석 수·회전율·객단가)를 적어 주세요.")
+                else:
+                    action = r.get("fix") or "좌석 수 × 회전율 × 객단가 × 영업일로 매출을 풀어 쓰고, 상권 평균보다 높게 잡은 이유를 적어 주세요."
+            elif r.get("key") == "citedStat":
+                problem = f"{AREA_TAG}기획서가 인용한 상권 수치 갱신 필요 (기획서 {p} / 상권 {a})"
+                action = r.get("fix") or "인용한 상권 수치를 현재 값으로 고쳐 적어 주세요."
             else:
-                problem = f"{AREA_TAG}{_josa(label, '이', '가')} 상권 분석과 다름 (기획서 {p} / 상권 {a})"
-                action = "차이가 나는 이유를 한 줄로 적거나, 기획서 내용을 상권 분석 값에 맞춰 보세요."
+                tail = f" ({gap})" if gap else ""
+                problem = f"{AREA_TAG}{_josa(label, '이', '가')} 상권 분석과 다름{tail} (기획서 {p} / 상권 {a})"
+                action = r.get("fix") or "차이가 나는 이유를 한 줄로 적거나, 기획서 내용을 상권 분석 값에 맞춰 보세요."
         else:
-            names = " · ".join(missing[:2])
+            priority = "보통"
+            names = " · ".join((r.get("basisMissing") or [])[:2])
             problem = f"{AREA_TAG}{_josa(names, '이', '가')} 없음 ({label})"
-            asks = [_ASK_BY_NAME[n] for n in missing if n in _ASK_BY_NAME]
+            asks = [_ASK_BY_NAME[n] for n in (r.get("basisMissing") or []) if n in _ASK_BY_NAME]
             action = ("고, ".join(a + " 적" for a in asks) + "어 두세요.") if 0 < len(asks) <= 2 else "빠진 항목을 기획서에 적어 두세요."
-        out.append(dict(priority="보통", problem=problem, action=action))
+        out.append(dict(priority=priority, problem=problem, action=action))
         if len(out) >= limit:
             break
     return out

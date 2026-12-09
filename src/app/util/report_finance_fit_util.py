@@ -157,6 +157,9 @@ def build_finance_fit(finance: FinanceRaw, checks: list[FinanceCheck], plan_text
                 fit, reason = "REVIEW", "계산 불일치 · 계산을 다시 확인"
                 # 검산식은 표의 '검산 · 수정 방법' 칸에 이미 있으므로 문단에서는 반복하지 않는다
                 fix = "적힌 값과 검산 값이 다릅니다. 계산을 다시 확인해 주세요."
+            elif c.result == "검산 불가":
+                fit, reason = "UNKNOWN", "검산 불가 · 표를 다 읽지 못함"
+                fix = "표의 일부 행을 읽지 못해 합계를 검산하지 못했습니다. 항목마다 한 줄씩 '항목 이름 + 금액(만 원)'으로 적어 주세요."
             elif c.result == "근거 누락":
                 fit, reason = "UNKNOWN", "정보 누락 · 계산에 필요한 값이 없음"
                 fix = f"{_opening(c)} 계산에 필요한 값이 없어 검산하지 못했습니다. 계산에 쓴 항목과 금액을 기획서에 적어 주세요."
