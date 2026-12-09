@@ -37,6 +37,22 @@ def _amount_spans(text: str) -> list[tuple[int, int, int]]:
     return spans
 
 
+def result_amount(text: str, keyword_pattern: str) -> int | None:
+    """키워드 뒤의 금액. 키워드 뒤에 산식이 이어지면("월 예상 매출 = 객단가 12,000원 × 100명 × 26일 = 3,120만 원",
+    "월 예상 순이익 = 3,120만 원 - 2,260만 원 = 860만 원") 첫 금액이 아니라 마지막 '=' 뒤의 결과를 읽는다.
+    (PDF 는 빼기 기호가 \x00 으로 읽히기도 한다)"""
+    k = re.search(keyword_pattern, text)
+    if not k:
+        return None
+    rest = text[k.end():]
+    eq = rest.rfind("=")
+    if eq >= 0 and re.search(r"[×÷+\-−*\x00]", rest[:eq]):
+        after = find_amounts(rest[eq + 1:])
+        if after:
+            return after[0][0]
+    return amount_after(text, keyword_pattern)
+
+
 def find_amounts(text: str) -> list[tuple[int, int]]:
     """문단 안의 금액을 (원 단위 금액, 금액이 시작하는 위치) 목록으로 돌려준다."""
     return [(won, start) for won, start, _ in _amount_spans(text)]
@@ -87,6 +103,25 @@ TIME_LABEL = r"(점심|저녁|아침|오전|오후|평일|주중|주말)"
 MATERIAL_ITEM_PATTERN = r"재료|원가|매입"
 
 
+# "창업 비용 항목 금액", "자금 조달 금액" 처럼 번호 없이 표 바로 위에 적은 짧은 표 제목은 20자 미만이라 문단에서 버려진다.
+# 그러면 그 표의 행이 어느 구역(창업 비용/자금 조달/월 운영 비용)인지 알 수 없어서, 제목 줄 앞에 표시를 붙여 구역 제목으로 쓴다.
+SUBTABLE_PREFIX = "0-0. "
+SUBTABLE_MAX_LEN = 25
+
+
+def mark_finance_subtables(text: str) -> str:
+    out = []
+    for line in text.split("\n"):
+        bare = line.strip()
+        # 표 제목은 "…금액 / …항목 / …내역 / …표" 로 끝나는 짧은 한 줄이다. 괄호가 있거나 "원 (창업 비용에 포함)"처럼 줄바꿈으로 잘린 문장 조각은 제목이 아니다.
+        if (bare and len(bare) <= SUBTABLE_MAX_LEN and not re.search(r"[\d()（）]", bare) and re.search(r"(?:금액|항목|내역|표)$", bare)
+                and re.match(r"[가-힣]", bare) and _section_kind(bare)):
+            out.append(SUBTABLE_PREFIX + bare)
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _section_kind(section: str) -> str | None:
     for kind, pattern in SECTION_RULES:
         if re.search(pattern, section):
@@ -134,6 +169,8 @@ def _row_kind(section: str, text: str, has_finance_section: bool) -> str | None:
         return None
     if _is_fixed_variable_row(text) and not re.search(TOTAL_PATTERN, text):
         return "monthly"
+    if section.startswith(SUBTABLE_PREFIX) and _section_kind(section):
+        return _section_kind(section)
     if not has_finance_section:
         return _item_kind(text)
     kind = _item_kind(text)
@@ -236,7 +273,7 @@ def find_operating_days(text: str, strong_only: bool = False) -> int | None:
 def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
     """[(section, 문단), ...] → FinanceRaw 필드 이름별 값 (dict)."""
     values = {
-        "startup_costs": [], "startup_cost_total": None, "funding": [],
+        "startup_costs": [], "startup_cost_total": None, "startup_row_count": None, "funding": [],
         "unit_price": None, "daily_customers": None, "operating_days": None,
         "monthly_sales": None, "material_ratio": None,
         "monthly_costs": [], "monthly_cost_total": None,
@@ -266,11 +303,11 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
             values["payback_months"] = float(m.group(1)) if m else None
         # "손의"는 OCR이 "손익"을 잘못 읽은 경우
         if values["break_even_sales"] is None:
-            values["break_even_sales"] = amount_after(text, r"손[익의]\s*분기")
+            values["break_even_sales"] = result_amount(text, r"손[익의]\s*분기")
         if values["monthly_sales"] is None and not re.search(r"손[익의]\s*분기", text):
-            values["monthly_sales"] = amount_after(text, r"(?:월\s*(?:예상\s*)?|예상\s*월?\s*)매출")
+            values["monthly_sales"] = result_amount(text, r"(?:월\s*(?:예상\s*)?|예상\s*월?\s*)매출")
         if values["monthly_profit"] is None:
-            values["monthly_profit"] = amount_after(text, r"순\s*이익|순\s*수익")
+            values["monthly_profit"] = result_amount(text, r"순\s*이익|순\s*수익")
         if values["monthly_profit"] is None and re.search(r"남을|남는|남길|남겨", text):
             values["monthly_profit"] = amount_after(text, r"매달|매월|한\s*달|월")
         if values["monthly_profit"] is None:
@@ -294,6 +331,10 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
             if kind == "monthly" and unit:
                 values["monthly_costs"].extend(_bare_monthly_items(text, unit))
             continue
+        # 창업 비용 표 행 수 (검산 때 읽은 항목 수와 맞는지 보려고 센다). 창업 비용 목차 아래의 금액 행만, 합계·결과 행은 제외
+        if (not is_sentence and _section_kind(section) == "startup" and not _is_result_row(text)
+                and not re.search(TOTAL_PATTERN, text)):
+            values["startup_row_count"] = (values["startup_row_count"] or 0) + max(1, len(_row_items(text)))
         if kind is None:
             # 목차 없는 기획서의 "창업 비용은 약 5천만 원" 같은 합계 문장
             if not has_finance_section and values["startup_cost_total"] is None and re.search(r"창업\s*비용|창업\s*자금", text):
@@ -408,7 +449,7 @@ def _clean_list(label: str, items: list[CostItem], excluded: list[str]) -> tuple
             continue
         # 자금 조달은 같은 대출이 요약 줄과 상세 줄에 이름만 조금 다르게 두 번 적히기 쉽다
         # ("정책자금 3,000만 원" / "소상공인 정책자금 대출 (연 3%, 5년 상환) 3,000만 원"). 금액이 같고 이름에 같은 낱말이 있으면 한 번만 센다.
-        if label == "자금 조달" and won is not None:
+        if label in ("자금 조달", "창업 비용") and won is not None:
             words = _name_words(item.name)
             twin = next((k for k in kept if k.amount == won and words & _name_words(k.name)), None)
             if twin is not None:

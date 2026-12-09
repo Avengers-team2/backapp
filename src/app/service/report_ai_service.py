@@ -6,7 +6,7 @@ from typing import get_args
 from app.infrastructure.llm import get_llm
 from app.schema.report_ai_schema import (Evidence, FinanceRaw, ItemKey, ItemReview, ReportAiLlmOutput,
     ReportAiResult, Suggestion)
-from app.util.report_paragraph_util import split_report_paragraphs
+from app.util.report_paragraph_util import split_finance_paragraphs, split_report_paragraphs
 from app.util.report_specificity_util import is_specific
 from app.util.report_model_feedback_util import (build_final_opinion, build_item_gaps, build_item_strengths,
     build_item_summary, build_key_strengths, build_summary)
@@ -323,4 +323,6 @@ async def extract_finance_for_model(text: str, paragraphs: list[tuple[int | None
         return sanitize_finance(finance, text), "Gemini 추출"   # 합계·결과 행 제외, 영업일 수는 원문으로 다시 확인
     except Exception as e:
         print(f"[재무 추출] Gemini 실패, 규칙 추출로 대신함: {type(e).__name__}: {e}")
-        return extract_finance([(section, para) for _, section, para in paragraphs]), "규칙 추출 (Gemini 응답 실패)"
+        # 규칙 추출은 짧은 표 행도 읽도록 재무용 문단 분리를 쓴다 (분류 모델용 문단은 그대로)
+        finance_paragraphs = split_finance_paragraphs(text) or paragraphs
+        return extract_finance([(section, para) for _, section, para in finance_paragraphs]), "규칙 추출 (Gemini 응답 실패)"

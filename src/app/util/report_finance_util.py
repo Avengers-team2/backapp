@@ -47,14 +47,9 @@ def sum_items(items: list[CostItem]) -> int | None:
     return total if found else None
 
 
-# 원 → "7,000만 원" 글자 (소수 한 자리까지)
+# 원 → "7,000만 원" 글자 (계산은 원 단위 정수로 하고, 표시만 만 원 단위로 반올림)
 def to_manwon(won: int | float) -> str:
-    man = won / 10000
-
-    if man.is_integer():
-        return f"{int(man):,}만 원"
-    else:
-        return f"{man:,.1f}만 원"
+    return f"{round(won / 10000):,}만 원"
 
 
 def to_months(months: int | float) -> str:
@@ -74,8 +69,11 @@ def is_match(original: float, calculated: float) -> bool:
 
 
 # 창업 비용 세부 항목의 합 = 적힌 합계?
+#  - 합계 행은 항목에서 이미 빠져 있다. 합산에 쓴 항목 수와 목록을 계산식에 같이 보여 준다 ("7개 항목 합산: 2,000만 원 + … = 6,500만 원").
+#  - 표 행 수와 읽은 항목 수가 다르면 불일치가 아니라 "검산 불가"(표를 다 읽지 못함)로 두고 감점하지 않는다.
 def check_startup_total(finance: FinanceRaw) -> FinanceCheck:
     label = "창업 비용 합계"
+    items = [item for item in finance.startup_costs if item.amount is not None]
     calculated = sum_items(finance.startup_costs)
     original = finance.startup_cost_total
 
@@ -88,9 +86,17 @@ def check_startup_total(finance: FinanceRaw) -> FinanceCheck:
             result="근거 누락",
         )
 
-    # 계산식: "3,000만 원 + 2,500만 원 + ... = 7,000만 원"
-    parts = [to_manwon(item.amount) for item in finance.startup_costs if item.amount is not None]
-    formula = " + ".join(parts) + f" = {to_manwon(calculated)}"
+    parts = [to_manwon(item.amount) for item in items]
+    formula = f"{len(items)}개 항목 합산: " + " + ".join(parts) + f" = {to_manwon(calculated)}"
+
+    rows = finance.startup_row_count
+    if rows is not None and rows != len(items):
+        return FinanceCheck(
+            label=label,
+            original=to_manwon(original),
+            formula=f"표 {rows}행 중 {len(items)}개 항목만 읽어 검산할 수 없음 ({formula})",
+            result="검산 불가",
+        )
 
     result = "일치" if is_match(original, calculated) else "불일치"
 
@@ -168,7 +174,7 @@ def check_monthly_cost(finance: FinanceRaw) -> FinanceCheck:
         return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
     parts = [to_manwon(item.amount) for item in finance.monthly_costs if item.amount is not None]
-    formula = " + ".join(parts) + f" = {to_manwon(calculated)}"
+    formula = f"{len(parts)}개 항목 합산: " + " + ".join(parts) + f" = {to_manwon(calculated)}"
 
     if is_match(original, calculated):
         result = "일치"
@@ -202,34 +208,43 @@ def check_profit(finance: FinanceRaw) -> FinanceCheck:
 
 
 # 투자금 회수 기간 = 창업 비용 ÷ 월 순이익? (순이익이 0 이하면 계산할 수 없어 근거 누락)
+#  - 기재값 기준(적힌 창업 비용 합계 ÷ 적힌 월 순이익)과 검산값 기준(항목 합 ÷ 월 매출 − 월 운영 비용)을 둘 다 계산한다.
+#    계산할 수 있는 기준이 모두 맞아야 "일치"다. 창업 비용 표를 다 읽지 못했으면(검산 불가) 검산값 기준은 쓰지 않는다.
 def check_payback(finance: FinanceRaw) -> FinanceCheck:
     label = "투자금 회수 기간"
 
-    cost = sum_items(finance.startup_costs)
-    if cost is None:
-        cost = finance.startup_cost_total
-
-    if finance.monthly_sales is not None and finance.monthly_cost_total is not None:
-        profit = finance.monthly_sales - finance.monthly_cost_total
-    else:
-        profit = finance.monthly_profit
-
     original = finance.payback_months
     original_text = f"약 {to_months(original)}개월" if original is not None else None
-    if cost is None or profit is None or original is None:
+
+    startup_ok = finance.startup_row_count is None or finance.startup_row_count == len(
+        [item for item in finance.startup_costs if item.amount is not None])
+    cost_sum = sum_items(finance.startup_costs) if startup_ok else None
+    monthly_sum = sum_items(finance.monthly_costs)
+    monthly_cost = monthly_sum if monthly_sum is not None else finance.monthly_cost_total
+    profit_calc = (finance.monthly_sales - monthly_cost
+                   if finance.monthly_sales is not None and monthly_cost is not None else None)
+
+    bases = []   # (이름, 창업 비용, 월 순이익)
+    if finance.startup_cost_total is not None and finance.monthly_profit is not None:
+        bases.append(("기재값 기준", finance.startup_cost_total, finance.monthly_profit))
+    if cost_sum is not None and profit_calc is not None:
+        bases.append(("검산값 기준", cost_sum, profit_calc))
+    if not bases and cost_sum is not None and finance.monthly_profit is not None:
+        bases.append(("기재값 기준", cost_sum, finance.monthly_profit))   # 합계를 적지 않은 기획서: 항목 합 ÷ 적힌 순이익
+
+    if original is None or not bases or any(profit <= 0 for _, _, profit in bases):
         return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
-    if profit <= 0:
-        return FinanceCheck(label=label, original=original_text, formula=None, result="근거 누락")
 
-    calculated = round(cost / profit, 1)
-    formula = f"{to_manwon(cost)} ÷ {to_manwon(profit)} = 약 {to_months(calculated)}개월"
+    lines, ok = [], True
+    for name, cost, profit in bases:
+        calculated = round(cost / profit, 1)
+        lines.append(f"{name}: {to_manwon(cost)} ÷ {to_manwon(profit)} = 약 {to_months(calculated)}개월")
+        if abs(original - calculated) > PAYBACK_TOLERANCE_MONTHS:
+            ok = False
+    unique = list(dict.fromkeys(line.split(": ", 1)[1] for line in lines))
+    formula = unique[0] if len(unique) == 1 else " / ".join(lines)   # 두 기준 값이 같으면 한 줄만
 
-    if abs(original - calculated) <= PAYBACK_TOLERANCE_MONTHS:
-        result = "일치"
-    else:
-        result = "불일치"
-
-    return FinanceCheck(label=label, original=original_text, formula=formula, result=result)
+    return FinanceCheck(label=label, original=original_text, formula=formula, result="일치" if ok else "불일치")
 
 
 # 손익분기 매출 = 고정비 ÷ (1 - 재료비 비율)?
