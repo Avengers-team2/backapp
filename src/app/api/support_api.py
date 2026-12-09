@@ -15,7 +15,7 @@ router = APIRouter()
 )
 async def search_programs(
     keyword: str = Query("", max_length=50),
-    scope: SearchScope = Query(SearchScope.ALL),
+    scope: list[SearchScope] = Query([]),
     stage: BusinessStage = Query(BusinessStage.ALL),
     input_id: int | None = Query(None),
     user_claims: UserClaimDTO | None = Depends(get_optional_user),

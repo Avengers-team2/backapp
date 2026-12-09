@@ -166,15 +166,17 @@ async def preload_programs() -> None:
         pass
 
 
-def _match_keyword(row: dict, keyword: str, scope: SearchScope) -> bool:
+def _match_keyword(row: dict, keyword: str, scopes: list[SearchScope]) -> bool:
     if not keyword:
         return True
-    if scope == SearchScope.TITLE:
-        fields = [row["title"]]
-    elif scope == SearchScope.ORGANIZATION:
-        fields = [row["organization"]]
-    else:
+    if not scopes or SearchScope.ALL in scopes:
         fields = [row["title"], row["organization"], row["summary"], row["category"]]
+    else:
+        fields = []
+        if SearchScope.TITLE in scopes:
+            fields.append(row["title"])
+        if SearchScope.ORGANIZATION in scopes:
+            fields.append(row["organization"])
     return any(keyword in normalize(f) for f in fields)
 
 
@@ -348,7 +350,7 @@ class SupportService:
         return today.year - birth.year - ((today.month, today.day) < (birth.month, birth.day))
 
     async def search(
-            self, keyword: str, scope: SearchScope, input_id: int | None, user_id: int | None,
+            self, keyword: str, scopes: list[SearchScope], input_id: int | None, user_id: int | None,
             stage: BusinessStage = BusinessStage.ALL,
     ) -> list[SupportProgramDTO]:
         try:
@@ -362,7 +364,7 @@ class SupportService:
         rows = [
             r for r in rows
             if (r["end_date"] is None or r["end_date"] >= today)
-            and _match_keyword(r, word, scope)
+            and _match_keyword(r, word, scopes)
             and _in_seoul(r)
             and _match_stage(r, stage)
             and _match_age(r, age)
