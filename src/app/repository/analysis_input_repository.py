@@ -22,6 +22,24 @@ class AnalysisInputRepository:
         await self.db.commit()
         return result.scalar_one()
 
+    # [같은 조건 재사용] 본인이 입력값 전부가 같은 조건으로 이미 분석 결과(같은 모델 버전)를 받은 적 있으면 그 input_id 를 돌려준다 (없으면 None)
+    async def find_same_input_with_result(self, user_id: int, values: dict, model_version: str) -> int | None:
+        same_values = [getattr(AnalysisInput, key).is_not_distinct_from(value) for key, value in values.items()]
+        query = (
+            select(AnalysisInput.input_id)
+            .join(Analysis, Analysis.input_id == AnalysisInput.input_id)
+            .where(
+                AnalysisInput.user_id == user_id,
+                *same_values,
+                Analysis.analysis_model_version == model_version,
+                Analysis.analysis_result_detail.is_not(None),
+            )
+            .order_by(AnalysisInput.input_id.desc())
+            .limit(1)
+        )
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
     # [결과 조회] 분석 조건 1건의 가장 최근 분석 결과를 가져온다 (없으면 None)
     async def get_analysis_by_input(self, input_id: int) -> Analysis | None:
         result = await self.db.execute(
