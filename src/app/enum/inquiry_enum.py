@@ -8,3 +8,4 @@ class InquiryType(str, enum.Enum):
 class InquiryStatus(str, enum.Enum):
     WAITING = "WAITING"    # 답변 대기
     ANSWERED = "ANSWERED"  # 답변 완료
+    CANCELED = "CANCELED"  # 회원이 취소 (답변 불가)

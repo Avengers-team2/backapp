@@ -101,6 +101,16 @@ class InquiryRepository:
         )
         await self.db.execute(query)
 
+    # 6. 문의 취소 (회원) - 답변 대기 중일 때만 바뀜 -> 바뀐 행 수 리턴 (0이면 이미 답변됐거나 취소됨)
+    async def cancel_inquiry(self, inquiry_id: int) -> int:
+        query = (
+            update(Inquiry)
+                .where(Inquiry.inquiry_id == inquiry_id, Inquiry.inquiry_status == InquiryStatus.WAITING)
+                .values(inquiry_status=InquiryStatus.CANCELED)
+        )
+        result = await self.db.execute(query)
+        return result.rowcount
+
 
 def get_inquiry_repository(db: AsyncSession = Depends(get_postgresql_db)):
     return InquiryRepository(db)
