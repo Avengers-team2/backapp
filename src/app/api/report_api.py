@@ -8,7 +8,7 @@ from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.subscription_dependency import require_subscription
 from app.service.report_export_service import ReportExportService, get_report_export_service
 from app.service.report_job_service import (
-    AreaMismatch, ReportJobService, get_report_job_service, run_report_review
+    AreaMismatch, PlanInsufficient, ReportJobService, get_report_job_service, run_report_review
 )
 
 router = APIRouter()
@@ -89,6 +89,13 @@ async def start_report_job(
             data=e.data.model_dump(by_alias=True)
         )
         return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=mismatch.model_dump())
+    except PlanInsufficient as e:
+        insufficient = ApiResponseDTO(
+            success=False,
+            message="기획서에 검토할 내용이 부족해요",
+            data=e.data.model_dump()
+        )
+        return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=insufficient.model_dump())
     background_tasks.add_task(run_report_review, report_job_id, report_job_service.s3_service)
 
     return ApiResponseDTO(

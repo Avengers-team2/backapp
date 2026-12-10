@@ -57,6 +57,29 @@ class ReportResultFinanceDTO(BaseModel):
     fit: Literal["FIT", "REVIEW", "UNKNOWN"] | None = None   # 적합 / 검토 필요 / 확인 불가
     fit_reason: str | None = None                            # 짧은 한 줄 (예: "계산은 맞음 · 고정비·변동비 구분 없음")
     fix: str | None = None                                   # 수정 방법 문장
+    # 근거 누락일 때 기획서에 실제로 없는 값과 안내 문장 (예전 결과에는 없어서 빈 목록 / null)
+    missing_inputs: list[str] = []                           # 예: ["하루 고객 수", "월 영업일"]
+    missing_note: str | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 내용 부족·불일치 안내 한 건 (백엔드 notices). 예전 결과에는 없음 → 빈 목록
+class ReportResultNoticeDTO(BaseModel):
+    type: str               # ITEM_MISSING / UNREADABLE_CONTENT / FINANCE_MISSING / FINANCE_MISMATCH / ITEM_TOO_SHORT / NO_NUMBERS / HEADING_MISMATCH
+    item_key: str | None = None
+    target: str             # 평가 항목 이름 또는 재무 검산 항목 이름
+    message: str
+    guide: str = ""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 기획서에서 빠졌거나 근거가 약한 평가 항목 한 줄 (예전 결과에는 없음 → 빈 목록)
+class ReportResultItemNoticeDTO(BaseModel):
+    item_key: str
+    label: str
+    guide: str              # "이런 내용을 적어 주세요" 한 문장
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
@@ -135,6 +158,14 @@ class ReportResultDTO(BaseModel):
     items: list[ReportResultItemDTO] = []
     suggestions: list[ReportResultSuggestionDTO] = []
     finance_checks: list[ReportResultFinanceDTO] = []
+    # 아래 다섯은 예전 결과에는 없다 (기본값이면 화면은 이전과 같게 나온다)
+    notices: list[ReportResultNoticeDTO] = []                # 유형별 안내 통합 목록 (화면 박스·팝업이 이것을 쓴다)
+    missing_items: list[ReportResultItemNoticeDTO] = []      # 기획서에서 찾지 못한 항목
+    short_items: list[ReportResultItemNoticeDTO] = []        # 항목 키워드는 있으나 한두 문장뿐이라 평가하기 어려운 항목
+    weak_items: list[ReportResultItemNoticeDTO] = []         # 문단은 있으나 숫자·기간 근거가 없는 항목
+    finance_empty: bool = False                              # 재무 값이 하나도 없음 → 검산 카드 대신 안내
+    finance_checklist: list[str] = []                        # finance_empty 일 때 적어야 할 값 목록
+    finance_missing_summary: str | None = None               # "재무 검산 7개 중 N개는 기획서에 값이 없어 …"
     final_opinion: str = ""
     pdf_file_name: str              # 검토 보고서 PDF 이름
     pdf_size: int | None = None     # 검토 보고서 PDF 용량(바이트)

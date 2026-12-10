@@ -162,7 +162,12 @@ def build_finance_fit(finance: FinanceRaw, checks: list[FinanceCheck], plan_text
                 fix = "표의 일부 행을 읽지 못해 합계를 검산하지 못했습니다. 항목마다 한 줄씩 '항목 이름 + 금액(만 원)'으로 적어 주세요."
             elif c.result == "근거 누락":
                 fit, reason = "UNKNOWN", "정보 누락 · 계산에 필요한 값이 없음"
-                fix = f"{_opening(c)} 계산에 필요한 값이 없어 검산하지 못했습니다. 계산에 쓴 항목과 금액을 기획서에 적어 주세요."
+                if c.missing_note:   # 어떤 값이 없는지 구체적으로 안내 (예전 결과·값 구분이 안 되는 경우는 아래 기본 문장)
+                    fix = c.missing_note
+                    if not c.missing_inputs:   # 월 순이익이 0 이하라 계산 못 한 경우는 '값 없음'이 아니다
+                        reason = "계산 불가 · 월 순이익이 0 이하"
+                else:
+                    fix = f"{_opening(c)} 계산에 필요한 값이 없어 검산하지 못했습니다. 계산에 쓴 항목과 금액을 기획서에 적어 주세요."
             else:
                 rule = FIT_RULES.get(c.label)
                 issues = rule(finance, text) if rule else []

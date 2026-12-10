@@ -278,6 +278,7 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
         "monthly_sales": None, "material_ratio": None,
         "monthly_costs": [], "monthly_cost_total": None,
         "monthly_profit": None, "payback_months": None, "break_even_sales": None,
+        "break_even_quantity": None, "break_even_unit": None, "fixed_cost_total": None,
     }
 
     # 재무 목차가 하나라도 있으면 목차 기준, 없으면 항목 이름 키워드 기준
@@ -291,12 +292,20 @@ def extract_finance_values(paragraphs: list[tuple[str, str]]) -> dict:
         # 1) 문장 패턴 (목차와 관계없이)
         if values["unit_price"] is None:
             values["unit_price"] = amount_after(text, r"객단가")
-        if values["daily_customers"] is None:
+        # 손익분기 문장의 "하루 40잔"은 하루 고객 수가 아니라 손익분기 판매량이다 (아래에서 따로 읽는다)
+        if values["daily_customers"] is None and not re.search(r"손[익의]\s*분기", text):
             values["daily_customers"] = _find_count(text, r"하루[^×x*=,.]*?(\d+)\s*(?:명|마리|건|팀|잔|개|인)")
+        if values["break_even_quantity"] is None:
+            m = re.search(r"손[익의]\s*분기[^.\n]*?(?:하루|일\s*평균|일)\s*(?:고객\s*|판매\s*|판매량\s*)?(?:약\s*)?(\d+)\s*(잔|명|건|개|팀|마리|인)", text)
+            if m:
+                values["break_even_quantity"], values["break_even_unit"] = int(m.group(1)), m.group(2)
+        if values["fixed_cost_total"] is None and re.search(r"(?:월\s*)?고정비(?:\s*합계)?\s*[은는:：]?\s*(?:약\s*)?\d", text):
+            values["fixed_cost_total"] = amount_after(text, r"(?:월\s*)?고정비(?:\s*합계)?")
         if values["operating_days"] is None:
             values["operating_days"] = find_operating_days(text)
         if values["material_ratio"] is None:
-            m = re.search(r"매출(?:액)?의\s*(?:약\s*)?(\d+(?:\.\d+)?)\s*%", text)
+            m = (re.search(r"매출(?:액)?의\s*(?:약\s*)?(\d+(?:\.\d+)?)\s*%", text)
+                 or re.search(r"(?:재료비|원가)\s*(?:비율|율)\s*[은는:：]?\s*(?:약\s*)?(\d+(?:\.\d+)?)\s*%", text))   # "재료비 비율 30%"도 읽는다
             values["material_ratio"] = float(m.group(1)) if m else None
         if values["payback_months"] is None:
             m = re.search(r"회수[^.]*?(\d+(?:\.\d+)?)\s*개월", text)

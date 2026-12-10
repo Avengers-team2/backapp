@@ -165,13 +165,73 @@ def items_for_sections(text: str, sections: list[str]) -> list[str | None]:
     return out
 
 
+# 장 제목과 내용이 다른 항목인지 (HEADING_MISMATCH) 판단하는 기준
+#  장 제목으로 배정한 항목과 모델 예측이 다르고, 그 장 문단의 과반이 '같은 다른 항목'으로 예측되면 장 제목보다 내용을 믿는다.
+#  모델 확신이 낮은 문단은 세지 않는다 (softmax 최고 확률이 기준 미만이면 제목 배정 유지).
+HEADING_MISMATCH_MIN_PROB = 0.7    # 이 확률 이상으로 예측한 문단만 '내용이 다른 항목'으로 센다
+HEADING_MISMATCH_MIN_PARAS = 2     # 장에 문단이 이만큼 이상일 때만 판단 (문단 하나로 장 전체를 뒤집지 않는다)
+ITEM_KEYS = ("item_differentiation", "market_customer", "business_model_profit", "marketing", "operation_plan", "risk_management")
+
+
+def find_heading_mismatches(text: str, paragraphs: list[tuple[int | None, str, str]],
+                            preds: list[tuple[str, float]]) -> list[dict]:
+    """[{chapter: "4. 마케팅 전략", title_item, to_item, indices}] — 최상위 장 단위. indices 는 장 제목 대신 모델 예측을 따르는 문단 번호(그 장의 문단 전부)."""
+    sections = [section for _, section, _ in paragraphs]
+    items = items_for_sections(text, sections)
+    titles = chapter_titles(text)
+    by_chapter: dict[str, list[int]] = {}
+    for i, (section, item) in enumerate(zip(sections, items)):
+        parsed = parse_numbered_heading(section)
+        if item and parsed:
+            by_chapter.setdefault(parsed[0].split("-")[0], []).append(i)
+    found = []
+    for top, idxs in by_chapter.items():
+        title_item = items[idxs[0]]
+        if len(idxs) < HEADING_MISMATCH_MIN_PARAS:
+            continue
+        votes: dict[str, list[int]] = {}
+        for i in idxs:
+            label, prob = preds[i]
+            if label in ITEM_KEYS and label != title_item and prob >= HEADING_MISMATCH_MIN_PROB:
+                votes.setdefault(label, []).append(i)
+        if not votes:
+            continue
+        to_item, moved = max(votes.items(), key=lambda kv: len(kv[1]))
+        if len(moved) * 2 > len(idxs):
+            # 제목 쪽 항목은 내용 없음으로 보므로 그 장의 문단은 모두 모델 예측을 따른다 (확신이 낮은 문단 포함)
+            found.append({"chapter": f"{top}. {titles.get(top, '')}".strip(), "title_item": title_item, "to_item": to_item, "indices": idxs})
+    return found
+
+
+def chapter_bodies_by_item(text: str) -> dict[str, str]:
+    """최상위 장 제목이 항목에 매핑되는 장의 본문(제목 줄 제외, 하위 장 포함, 길이와 상관없이 전부). 장 양식이 아니면 빈 dict."""
+    if not is_chapter_form(text):
+        return {}
+    bodies: dict[str, list[str]] = {}
+    current, last_top, chapters = None, -1, chapter_titles(text)
+    for raw in (text or "").replace("\r\n", "\n").split("\n"):
+        parsed = parse_numbered_heading(raw)
+        state = next_chapter_state(parsed, last_top)
+        if state is not None:
+            last_top = state
+            if "-" not in parsed[0]:
+                current = item_for_title(chapters.get(parsed[0], parsed[1]))
+            continue
+        if current and raw.strip():
+            bodies.setdefault(current, []).append(raw.strip())
+    return {k: "\n".join(v) for k, v in bodies.items()}
+
+
 def assign_items_by_section(text: str, paragraphs: list[tuple[int | None, str, str]],
-                            preds: list[tuple[str, float]]) -> tuple[list[tuple[str, float]], int]:
-    """모델 예측(preds)을 장 제목 기준으로 바로잡는다. (바뀐 예측 목록, 바뀐 문단 수)"""
+                            preds: list[tuple[str, float]], keep_model: set[int] | None = None) -> tuple[list[tuple[str, float]], int]:
+    """모델 예측(preds)을 장 제목 기준으로 바로잡는다. (바뀐 예측 목록, 바뀐 문단 수)
+    keep_model: 장 제목과 내용이 다르다고 본 문단 번호 — 이 문단은 모델 예측을 그대로 둔다."""
     items = items_for_sections(text, [section for _, section, _ in paragraphs])
     fixed, changed = [], 0
-    for item, (label, prob) in zip(items, preds):
-        if item and item != label:
+    for i, (item, (label, prob)) in enumerate(zip(items, preds)):
+        if keep_model and i in keep_model:
+            fixed.append((label, prob))
+        elif item and item != label:
             fixed.append((item, min(prob, OVERRIDE_PROB)))
             changed += 1
         else:

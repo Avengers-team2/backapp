@@ -20,7 +20,9 @@ from reportlab.graphics.shapes import Drawing, Rect
 from reportlab.pdfgen import canvas as rl_canvas
 from reportlab.platypus import CondPageBreak, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.schema.report_ai_schema import ReportAiResult
+from app.schema.report_ai_schema import Notice, ReportAiResult
+from app.util.report_notice_util import TYPE_ORDER, TYPE_TITLES
+from app.util.report_finance_util import finance_missing_summary
 from app.util.report_score_util import item_score, total_grade
 from app.util.report_specificity_util import numeric_tokens
 
@@ -448,12 +450,15 @@ def _focus_points(result: ReportAiResult, area_comparison=None) -> list[tuple[st
         if c.result == "근거 누락" and c.original:
             points.append((f"재무 · {c.label}", f"기획서 수치 {c.original}을 검산할 근거가 없습니다."))
     finance_labels = [name.split(" · ", 1)[-1] for name, _ in points]
+    missing_labels = [m.label for m in getattr(result, "missing_items", [])]   # 위쪽 '빠진 항목' 박스에서 이미 보여 준 항목은 여기서 반복하지 않는다
     for s in result.llm.suggestions:
         # 재무 줄과 같은 내용, 그리고 위에서 이미 보여 준 상권 줄과 같은 [상권] 제안은 건너뜀
-        if s.priority == "높음" and not s.problem.startswith(AREA_TAG_PREFIX) and not any(lb in s.problem for lb in finance_labels):
+        if (s.priority == "높음" and not s.problem.startswith(AREA_TAG_PREFIX) and not any(lb in s.problem for lb in finance_labels)
+                and not any(lb in s.problem for lb in missing_labels)):
             points.append((_short(s.problem, 34), _short(re.split(r"(?<=[.다요])\s", s.action.strip())[0], 400)))
+    missing_keys = {m.item_key for m in getattr(result, "missing_items", [])}
     for item in sorted(result.llm.items, key=lambda i: i.score):
-        if item_score(item.score) >= 100:
+        if item_score(item.score) >= 100 or item.item_key in missing_keys:
             continue
         gap = item.gaps[0] if item.gaps else item.evidence.judgment
         points.append((ITEM_LABELS.get(item.item_key, item.item_key),
@@ -522,6 +527,46 @@ def _focus_box(result: ReportAiResult, area_comparison=None):
                                bg=ORANGE_LIGHT, border=colors.HexColor("#F5D5B8"), bar=ORANGE, pad_v=FOCUS_PAD_V, pad_h=FOCUS_PAD_H)])
 
 
+# 안내 박스 (있을 때만): result.notices 를 유형별로 묶어 보여 준다. 유형마다 최대 NOTICE_PER_TYPE 건, 나머지는 "외 N건".
+# 근거가 약한 항목(weak_items)은 아래에 따로 적는다.
+MISSING_HEX = "#B42318"   # 빠진 항목 강조색 (최우선 판정색과 같은 붉은색)
+NOTICE_PER_TYPE = 3
+
+
+def _missing_box(result: ReportAiResult):
+    notices = getattr(result, "notices", [])
+    if not notices and getattr(result, "missing_items", []):   # notices 가 없는 예전 결과는 빠진 항목 목록으로 대신
+        notices = [Notice(type="ITEM_MISSING", item_key=m.item_key, label=m.label, message=f"{m.label} 내용을 찾지 못했어요.", guide=m.guide)
+                   for m in result.missing_items]
+    weak_items = getattr(result, "weak_items", [])
+    if not notices and not weak_items:
+        return None
+    body = []
+    for type_ in TYPE_ORDER:
+        if type_ == "UNREADABLE_CONTENT":   # 읽지 못한 내용 안내는 화면에서만 보여 준다
+            continue
+        group = [n for n in notices if n.type == type_]
+        if not group:
+            continue
+        title = f"{TYPE_TITLES[type_]} {len(group)}개" if type_ == "ITEM_MISSING" else TYPE_TITLES[type_]
+        body += [_colored(title, MISSING_HEX if type_ == "ITEM_MISSING" else ACCENT_ORANGE, "label"), Spacer(1, FOCUS_TITLE_GAP)]
+        for n in group[:NOTICE_PER_TYPE]:
+            body += [_p(n.message, "focus_name")]
+            if n.guide:
+                body += [Spacer(1, FOCUS_NAME_GAP), _p(n.guide, "focus_reason")]
+            body += [Spacer(1, FOCUS_ITEM_GAP)]
+        if len(group) > NOTICE_PER_TYPE:
+            body += [_p(f"외 {len(group) - NOTICE_PER_TYPE}건", "small"), Spacer(1, FOCUS_ITEM_GAP)]
+    if weak_items:
+        body += [_colored(f"근거를 더하면 좋은 항목 {len(weak_items)}개", ACCENT_ORANGE, "label"), Spacer(1, FOCUS_TITLE_GAP)]
+        for w in weak_items:
+            body += [_p(w.label, "focus_name"), Spacer(1, FOCUS_NAME_GAP), _p(w.guide, "focus_reason"), Spacer(1, FOCUS_ITEM_GAP)]
+    body = body[:-1]   # 마지막 간격은 카드 안쪽 여백이 대신한다
+    has_missing = any(n.type == "ITEM_MISSING" for n in notices)
+    tone = (colors.HexColor("#FDECEC"), colors.HexColor("#F3C9C9"), colors.HexColor(MISSING_HEX)) if has_missing else (ORANGE_LIGHT, colors.HexColor("#F5D5B8"), ORANGE)
+    return _card(body, bg=tone[0], border=tone[1], bar=tone[2], pad_v=FOCUS_PAD_V, pad_h=FOCUS_PAD_H)
+
+
 def _summary_block(result: ReportAiResult, area_comparison=None, tiles=None) -> list:
     left_w = CONTENT_W * 0.30
     gap = S16
@@ -541,6 +586,9 @@ def _summary_block(result: ReportAiResult, area_comparison=None, tiles=None) -> 
     parts: list = [top]
     if tiles:
         parts += [Spacer(1, S24), tiles]
+    missing = _missing_box(result)   # '먼저 확인할 N가지' 위에
+    if missing:
+        parts += [Spacer(1, S24), missing]
     focus = _focus_box(result, area_comparison)
     if focus:
         parts += [Spacer(1, S24), focus]
@@ -622,13 +670,15 @@ def _norm_key(text: str) -> str:
 
 
 # 항목별 상세 카드 (이름·등급·점수 머리 + 원문 근거 + 잘된 점 + 보완할 점). 쪽 중간에서 끊기지 않게 묶는다.
-def _item_detail(item, grade):
+def _item_detail(item, grade, missing_guide=None):
     color = _grade_color(grade)
     head = Paragraph(
         f'{escape(ITEM_LABELS.get(item.item_key, item.item_key))}  '
         f'<font color="{color}">{escape(grade or "-")} · {item_score(item.score)}점</font>', STYLES["h3"])
     block = [head]
     quote_key = _norm_key(item.evidence.quote) if item.evidence.quote else None
+    if missing_guide:   # 빠진 항목: 무엇을 적으면 되는지
+        block += [Spacer(1, S4), _colored("기획서에서 이 항목의 내용을 찾지 못했어요.", MISSING_HEX, "small"), _p(missing_guide, "small")]
     if item.evidence.quote:
         page = f" (p.{item.evidence.page})" if item.evidence.page else ""
         block += [Spacer(1, S4), _p(f"원문 근거{page}: “{item.evidence.quote}”", "small")]
@@ -659,7 +709,9 @@ def _fit_cell(fit, reason, width, note=None, label=None, note_color=None) -> lis
 
 
 # 재무 판정 칸: 계산이 맞으면 "계산 일치"(보완할 점이 있으면 별도 "보완 제안 있음" 표시), 틀리면 "검토 필요", 값이 없으면 "확인 불가"
-def _finance_verdict(fit, has_fix: bool, width) -> list:
+def _finance_verdict(fit, has_fix: bool, width, check=None) -> list:
+    if check is not None and check.result == "근거 누락" and check.missing_note and not check.missing_inputs:
+        return _fit_cell("UNKNOWN", "월 순이익 0 이하", width, label="계산 불가")   # 값이 없는 게 아니라 계산할 수 없는 경우
     if fit == "FIT":
         return _fit_cell("FIT", None, width, "보완 제안 있음" if has_fix else None, label="계산 일치", note_color="#B9770E")
     if fit == "REVIEW":
@@ -691,7 +743,7 @@ def _finance_section(result: ReportAiResult, finance_fit, title: str = "3. 재�
     for i, c in enumerate(result.finance_checks):
         saved = by_label.get(c.label, {})
         fit = saved.get("fit") or RESULT_TO_FIT.get(c.result, "UNKNOWN")
-        fix = saved.get("fix")
+        fix = saved.get("fix") or (c.missing_note if c.result == "근거 누락" else None)   # 예전 저장본에 fix 가 없어도 안내 문장은 보여 준다
         original = c.original or "-"
         if " + " in original:   # 예전 형식(구성 항목이 줄줄이 적힌 값)이면 합계만
             original = original.rsplit("= ", 1)[-1] if "=" in original else original
@@ -701,7 +753,7 @@ def _finance_section(result: ReportAiResult, finance_fit, title: str = "3. 재�
                 fix = "보완하면 좋은 점: " + re.sub(r"^계산은 맞아요\.\s*", "", fix)
             middle += [Spacer(1, S4), _p(fix, "cell_fix")]
         verdict = (_fit_cell("UNKNOWN", "검산 불가", cols[-1] - 16) if c.result == "검산 불가"
-                   else _finance_verdict(fit, bool(fix) and fit == "FIT", cols[-1] - 16))
+                   else _finance_verdict(fit, bool(fix) and fit == "FIT", cols[-1] - 16, c))
         row = [_p(c.label, "cell_bold"), _p(original, "cell_right"), middle]
         if with_recalc:
             row.append(_recalc_cell(c.label, recalc))
@@ -712,7 +764,9 @@ def _finance_section(result: ReportAiResult, finance_fit, title: str = "3. 재�
     note = "기획서에 적힌 수치를 다시 계산하고, 계산에 필요한 내용이 기획서에 있는지 함께 확인한 결과입니다."
     if with_recalc:
         note += " 오른쪽 열은 매출만 상권 점포당 월평균으로 바꾸고 기획서의 비용 구조는 그대로 둔 재산정입니다."
-    return _section(title) + [_p(note, "small"), Spacer(1, S8),
+    summary = finance_missing_summary(result.finance_checks)   # 값이 없어 검산하지 못한 개수 (없으면 줄 자체가 없다)
+    summary_flow = [_colored(summary, ACCENT_ORANGE, "cell_bold"), Spacer(1, S4)] if summary else []
+    return _section(title) + summary_flow + [_p(note, "small"), Spacer(1, S8),
                               _table(header, rows, cols, highlight_rows=highlight, right_cols=(1,))]
 
 
@@ -1018,17 +1072,33 @@ def _items_section(title: str, result: ReportAiResult, area_adjustment=None) -> 
         if a and a.get("deduction_steps"):
             cell.append(_p(f"상권 반영 {a['adjusted_score']}점", "cell_small_right"))
         return cell
+    missing_keys = {m.item_key for m in getattr(result, "missing_items", [])}
+
+    def grade_cell(i):
+        grade = _colored(grades.get(i.item_key, "-"), _grade_color(grades.get(i.item_key)), "cell_center")
+        if i.item_key not in missing_keys:
+            return grade
+        badge = _fit_badge("UNKNOWN", None, "내용 없음")   # 관련 문단이 하나도 없는 항목
+        badge.hAlign = "CENTER"
+        return [grade, Spacer(1, S4), badge]
     rows = [[_p(ITEM_LABELS.get(i.item_key, i.item_key), "cell_bold"),
-             _colored(grades.get(i.item_key, "-"), _grade_color(grades.get(i.item_key)), "cell_center"),
+             grade_cell(i),
              score_cell(i), _ph(i.evidence.judgment, "cell")] for i in llm.items]
     cols = [CONTENT_W * r for r in ITEM_TABLE_COLS]
+    guide_for = {m.item_key: m.guide for m in result.missing_items}
     return _section(title) + [
         _table(["평가 항목", "등급", "점수", "평가 의견"], rows, cols, right_cols=(2,), center_cols=(1,),
                min_row_h=ITEM_ROW_MIN_H, valign="MIDDLE"),
-        Spacer(1, S24)] + [_item_detail(i, grades.get(i.item_key)) for i in llm.items]
+        Spacer(1, S24)] + [_item_detail(i, grades.get(i.item_key), guide_for.get(i.item_key)) for i in llm.items]
 
 
 def _finance_or_empty(title: str, result: ReportAiResult, finance_fit, recalc=None) -> list:
+    if result.finance_empty and result.finance_checklist:
+        # 재무 값이 하나도 없으면 7행을 모두 '정보 누락'으로 채우지 않고, 안내 박스 하나와 필요한 값 목록으로 대신한다
+        box = [_colored("기획서에서 재무 수치를 찾지 못했어요", ACCENT_ORANGE, "label"), Spacer(1, S4),
+               _p("창업 비용·매출·운영 비용 같은 숫자가 없어 재무 검산 7개를 하지 못했습니다. 아래 값을 기획서에 적으면 검산할 수 있어요.", "body"),
+               Spacer(1, S8)] + _bullets(result.finance_checklist)
+        return _section(title) + [_card(box, bg=ORANGE_LIGHT, border=colors.HexColor("#F5D5B8"), bar=ORANGE)]
     if result.finance_checks:
         return _finance_section(result, finance_fit, title, recalc)
     return _section(title) + [_card([_p("재무 수치를 읽지 못해 점검하지 못했어요.", "body")], bg=GRAY_LIGHT)]
