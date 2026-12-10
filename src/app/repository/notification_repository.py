@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.infrastructure.postgresql import get_postgresql_db
 from app.model.notification_model import Notification
 
+POST_KINDS = ("COMMENT", "REPLY", "LIKE")
+
 
 class NotificationRepository:
     def __init__(self, db: AsyncSession):
@@ -71,8 +73,11 @@ class NotificationRepository:
         return result.rowcount > 0
 
     async def delete_by_post(self, post_id: int) -> None:
-        """글이 지워지면 그 글의 알림도 함께 지운다"""
-        await self.db.execute(delete(Notification).where(Notification.post_id == post_id))
+        """글이 지워지면 그 글의 알림도 함께 지운다 (게시글 알림만. 지원사업 알림의 post_id 는 분석 번호다)"""
+        await self.db.execute(delete(Notification).where(
+            Notification.post_id == post_id,
+            Notification.notification_kind.in_(POST_KINDS),
+        ))
 
 
 def get_notification_repository(db: AsyncSession = Depends(get_postgresql_db)):
