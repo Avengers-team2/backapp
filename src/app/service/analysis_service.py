@@ -123,6 +123,10 @@ class AnalysisService:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e))
 
         values = to_input_values(dto)
+        # 입력값 전부가 같은 조건으로 이미 분석한 적 있으면 새로 만들지 않고 그 조건을 그대로 쓴다 (결과 화면에서 다시 계산하지 않게)
+        same_input_id = await self.input_repo.find_same_input_with_result(user_id, values, MODEL_VERSION)
+        if same_input_id is not None:
+            return same_input_id
         values["user_id"] = user_id
         return await self.input_repo.create_input(values)
 
