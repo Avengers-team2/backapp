@@ -56,3 +56,17 @@ async def get_my_inquiry(
         message="내 문의 상세 조회 성공",
         data=data
     )
+
+
+# 4. 내 문의 취소 (PATCH /inquiries/{inquiry_id}/cancel) - 답변 대기 중일 때만
+@router.patch("/{inquiry_id}/cancel", summary="내 문의 취소", response_model=ApiResponseDTO[None])
+async def cancel_my_inquiry(
+    inquiry_id: int,
+    user: UserClaimDTO = Depends(get_current_user),
+    service: InquiryService = Depends(get_inquiry_service)
+):
+    await service.cancel_my_inquiry(user.user_id, inquiry_id)
+    return ApiResponseDTO(
+        success=True,
+        message="문의 취소 성공"
+    )

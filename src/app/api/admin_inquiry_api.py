@@ -18,7 +18,7 @@ router = APIRouter(dependencies=[Depends(require_admin)])
 async def admin_get_inquiries(
     page: int = Query(1, ge=1, description="페이지 번호"),
     size: int = Query(10, ge=1, le=50, description="페이지당 개수"),
-    status: InquiryStatus | None = Query(None, description="답변 상태 (없으면 전체, WAITING, ANSWERED)"),
+    status: InquiryStatus | None = Query(None, description="답변 상태 (없으면 전체, WAITING, ANSWERED, CANCELED)"),
     keyword: str | None = Query(None, description="제목·내용 검색어"),
     service: InquiryService = Depends(get_inquiry_service)
 ):

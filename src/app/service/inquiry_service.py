@@ -46,6 +46,24 @@ class InquiryService:
 
         return InquiryDetailResponseDTO.model_validate(inquiry)
 
+    # 4. 내 문의 취소 (본인 문의, 답변 대기 중일 때만)
+    async def cancel_my_inquiry(self, user_id: int, inquiry_id: int) -> None:
+        inquiry = await self.inquiry_repo.get_by_id(inquiry_id)
+        if inquiry is None:
+            raise _inquiry_not_found_error()
+
+        if inquiry.user_id != user_id:
+            raise _inquiry_forbidden_error()
+
+        # 이미 답변됐거나 취소된 문의는 취소 못 함 (조회~취소 사이에 답변이 달린 경우도 rowcount 0으로 막힘)
+        updated = await self.inquiry_repo.cancel_inquiry(inquiry_id)
+        if updated == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="답변 대기 중인 문의만 취소할 수 있습니다."
+            )
+        await self.inquiry_repo.db.commit()
+
     # ----- 관리자 -----
 
     # 4. 문의 목록 (상태별)
@@ -69,8 +87,16 @@ class InquiryService:
 
     # 6. 답변 작성 (이미 답변한 문의에 다시 보내면 덮어쓰기 -> 답변 수정)
     async def answer_inquiry(self, inquiry_id: int, admin_id: int, answer_dto: InquiryAnswerDTO) -> None:
-        if await self.inquiry_repo.get_by_id(inquiry_id) is None:
+        inquiry = await self.inquiry_repo.get_by_id(inquiry_id)
+        if inquiry is None:
             raise _inquiry_not_found_error()
+
+        # 회원이 취소한 문의에는 답변 못 함
+        if inquiry.inquiry_status == InquiryStatus.CANCELED:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="회원이 취소한 문의에는 답변할 수 없습니다."
+            )
 
         await self.inquiry_repo.answer_inquiry(inquiry_id, admin_id, answer_dto.inquiry_answer)
         await self.inquiry_repo.db.commit()
