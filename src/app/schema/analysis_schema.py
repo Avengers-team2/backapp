@@ -36,6 +36,11 @@ class SavedAnalysisDTO(BaseModel):
     predicted_sales: int | None = None    # 분기(3개월) 합계
     predict_quarter: str | None = None
     analyzed_at: datetime | None = None
+    # 결과 화면 링크 쿼리용 (area·areaName·industry·industryCode). 지도 점포 마커·검색창 문구에 쓴다
+    trdar_cd: str | None = None
+    area_name: str | None = None
+    industry_code: str | None = None
+    industry_name: str | None = None
 
 
 # 저장 요청 결과
