@@ -9,10 +9,15 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 
 from app.infrastructure.postgresql import AsyncSessionLocal
+from app.model.analysis_input import AnalysisInput
+from app.model.analysis_model import Analysis
+from app.model.notification_model import Notification
 from app.model.support_bookmark_model import SupportBookmark
 from app.model.user_model import User
+from app.repository.analysis_input_repository import AnalysisInputRepository
 from app.repository.user_repository import WITHDRAWN_STATUS
 from app.service.support_bookmark_service import _fallback_url, _program_index
+from app.service.support_service import SupportService, _in_seoul, load_programs
 from app.util.mail_util import send_mail
 
 log = logging.getLogger(__name__)
@@ -22,6 +27,10 @@ SEND_START_HOUR = 9
 SEND_END_HOUR = 21
 CHECK_INTERVAL_SECONDS = 30 * 60
 ALERT_DAYS = (2, 0)
+KIND_SUPPORT_NEW = "SUPPORT_NEW"
+NEW_PROGRAM_DAYS = 7
+NEW_PROGRAM_MAX_PER_ANALYSIS = 3
+NEW_PROGRAM_INTERVAL_SECONDS = 3 * 60 * 60
 FRONT_URL = os.getenv("FRONT_END_URL", "").rstrip("/")
 SUPPORT_PAGE_URL = f"{FRONT_URL}/support"
 MAIL_ASSET_DIR = Path(__file__).resolve().parent.parent / "data" / "mail"
@@ -221,3 +230,74 @@ async def run_deadline_alert_loop() -> None:
             except Exception:
                 log.exception("지원사업 마감 알림 실행 실패, 다음 확인 때 다시 시도")
         await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+
+
+async def _fresh_programs(today: date) -> list[dict]:
+    since = today - timedelta(days=NEW_PROGRAM_DAYS)
+    return [
+        r for r in await load_programs()
+        if r["start_date"] and since <= r["start_date"] <= today
+        and (r["end_date"] is None or r["end_date"] >= today)
+        and _in_seoul(r)
+    ]
+
+
+async def send_new_program_notices(today: date) -> int:
+    fresh = await _fresh_programs(today)
+    if not fresh:
+        return 0
+
+    async with AsyncSessionLocal() as db:
+        saved = (await db.execute(
+            select(AnalysisInput.input_id, AnalysisInput.user_id)
+            .join(Analysis, Analysis.input_id == AnalysisInput.input_id)
+            .join(User, User.user_id == AnalysisInput.user_id)
+            .where(Analysis.analysis_is_saved.is_(True), User.user_status != WITHDRAWN_STATUS)
+            .distinct()
+        )).all()
+        service = SupportService(AnalysisInputRepository(db), None)
+
+        created = 0
+        for input_id, user_id in saved:
+            try:
+                matched = await service._filter_by_analysis(fresh, input_id, user_id)
+            except Exception as e:
+                log.warning("새 지원사업 알림 매칭 실패 input_id=%s: %s", input_id, e)
+                continue
+            titles = list(dict.fromkeys(r["title"][:200] for r in matched))
+            if not titles:
+                continue
+            sent = set((await db.execute(
+                select(Notification.post_title).where(
+                    Notification.receiver_id == user_id,
+                    Notification.notification_kind == KIND_SUPPORT_NEW,
+                    Notification.post_id == input_id,
+                    Notification.post_title.in_(titles),
+                )
+            )).scalars())
+            now = datetime.now(timezone.utc)
+            for title in [t for t in titles if t not in sent][:NEW_PROGRAM_MAX_PER_ANALYSIS]:
+                db.add(Notification(
+                    receiver_id=user_id,
+                    notification_kind=KIND_SUPPORT_NEW,
+                    post_id=input_id,
+                    post_title=title,
+                    notification_count=1,
+                    notification_created_at=now,
+                ))
+                created += 1
+        await db.commit()
+        return created
+
+
+async def run_new_program_alert_loop() -> None:
+    while True:
+        now = datetime.now(KST)
+        if SEND_START_HOUR <= now.hour < SEND_END_HOUR:
+            try:
+                count = await send_new_program_notices(now.date())
+                if count:
+                    log.info("새 지원사업 알림 %d건 생성", count)
+            except Exception:
+                log.exception("새 지원사업 알림 실행 실패, 다음 확인 때 다시 시도")
+        await asyncio.sleep(NEW_PROGRAM_INTERVAL_SECONDS)
