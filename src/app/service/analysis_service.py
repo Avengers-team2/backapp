@@ -223,6 +223,7 @@ class AnalysisService:
             if inp.input_id in items:  # 같은 조건의 결과가 여러 개면 최근 것만
                 continue
             label, summary = input_title(inp)
+            area = find_trdar(inp.input_trdar_cd)
             items[inp.input_id] = SavedAnalysisDTO(
                 input_id=inp.input_id,
                 analysis_id=analysis.analysis_id,
@@ -232,6 +233,10 @@ class AnalysisService:
                 predicted_sales=analysis.analysis_predicted_sales,
                 predict_quarter=analysis.analysis_predict_quarter,
                 analyzed_at=analysis.analysis_created_at,
+                trdar_cd=inp.input_trdar_cd,
+                area_name=area["name"] if area else None,
+                industry_code=inp.input_industry_small,
+                industry_name=label_by_code(inp.input_industry_small) or None,
             )
         return list(items.values())
 
