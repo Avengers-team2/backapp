@@ -7,14 +7,18 @@ from app.infrastructure.llm import get_llm
 from app.schema.report_ai_schema import (Evidence, FinanceRaw, ItemKey, ItemReview, ReportAiLlmOutput,
     ReportAiResult, Suggestion)
 from app.util.report_paragraph_util import split_finance_paragraphs, split_report_paragraphs
-from app.util.report_plan_section_util import assign_items_by_section, header_context_by_item
+from app.util.report_plan_section_util import (assign_items_by_section, chapter_bodies_by_item, find_heading_mismatches,
+    header_context_by_item, is_chapter_form)
 from app.util.report_specificity_util import is_specific
 from app.util.report_model_feedback_util import (build_final_opinion, build_item_gaps, build_item_strengths,
     build_item_summary, build_key_strengths, build_summary)
 from app.util.report_finance_extract_util import extract_finance, sanitize_finance
 from app.service.report_narrative_service import apply_narrative, build_narrative_context, write_narrative_with_llm
 from app.util.report_finance_util import (build_finance_checks, build_finance_suggestions, build_grades,
-    calc_total_score, cap_profit_score, total_to_grade, PROFIT_ITEM_KEY, PROFIT_MAX_SCORE_WHEN_MISMATCH)
+    calc_total_score, cap_profit_score, total_to_grade, PROFIT_ITEM_KEY, PROFIT_MAX_SCORE_WHEN_MISMATCH,
+    FINANCE_CHECKLIST, finance_is_empty)
+from app.util.report_notice_util import build_notices, finance_notices
+from app.util.report_item_gap_util import build_item_notices, missing_guide, short_guide
 
 PROMPT = "v3.3"
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm_prompt" / "startfit_review_prompt.md"
@@ -48,9 +52,10 @@ SECTION_KEYWORDS = {
     "risk_management": ["위험", "리스크", "대응"],
 }
 
-async def analyze_report(text: str) -> ReportAiResult:
+async def analyze_report(text: str, unreadable_source: bool = False) -> ReportAiResult:
+    # unreadable_source: 원본에 읽지 못했을 수 있는 표·이미지가 있는지 (report_unreadable_util). 모델 모드 안내에만 쓴다.
     if os.getenv("REVIEW_MODE") == "model":
-        return await analyze_report_with_model(text)
+        return await analyze_report_with_model(text, unreadable_source)
 
     system_prompt = PROMPT_PATH.read_text(encoding="utf-8")
     structured_llm = get_llm().with_structured_output(ReportAiLlmOutput)
@@ -84,8 +89,10 @@ async def analyze_report(text: str) -> ReportAiResult:
     total_score = calc_total_score(llm_output.items)
     total_grade = total_to_grade(total_score)
 
+    finance_empty = finance_is_empty(llm_output.finance)
     return ReportAiResult(llm=llm_output, grades=grades, total_score=total_score, total_grade=total_grade,
-        finance_checks=finance_checks, prompt_version=PROMPT)
+        finance_checks=finance_checks, prompt_version=PROMPT, notices=finance_notices(finance_checks),
+        finance_empty=finance_empty, finance_checklist=FINANCE_CHECKLIST if finance_empty else [])
 
 
 def count_to_score(count: int) -> int:
@@ -126,23 +133,25 @@ def cap_profit_score_when_missing(items: list[ItemReview], checks) -> None:
 # ─────────────────────────────────────────
 # 사업계획서 여부 판단 (모델 모드용)
 #  문단 분류 모델은 어떤 글이든 6개 항목 중 하나로 나눠 담기 때문에, 모델 결과만으로는 사업계획서가 아닌 문서를 거를 수 없다.
-#  그래서 아래 기준 중 2개 이상에 해당하면 사업계획서가 아닌 것으로 보고 UNAVAILABLE 로 돌려보낸다. (Gemini 모드의 UNAVAILABLE 과 같은 처리)
-#   1) 6개 항목 키워드(SECTION_KEYWORDS)가 글 전체에 나오는 항목이 PLAN_MIN_ITEM_WORDS 개 미만
-#   2) 사업계획서 핵심어(PLAN_CORE_TERMS)가 PLAN_MIN_CORE_TERMS 종류 미만
-#   3) 서로 다른 금액·비율 숫자(예: 1,200만 원, 35%)가 PLAN_MIN_NUMBERS 개 미만 (같은 값 반복은 1개로 센다)
-#   4) 문서 형태가 회의록·대화 같음 (doc_form): 줄 맨 앞의 '참석자 N'·'00:01' 표기가 PLAN_MAX_MEETING_MARKS 번 이상이거나,
-#      말투 문장(-거예요·-잖아요·-죠 등)이 PLAN_MIN_SPOKEN_SENTENCES 문장 이상이면서 전체의 PLAN_MAX_SPOKEN_RATIO 이상
-#   5) 모델이 문단을 찾은 항목이 PLAN_MIN_MODEL_ITEMS 개 미만 (모델을 돌린 뒤에만 확인)
+#  그래서 "사업계획서가 아닌 문서"일 때만 UNAVAILABLE 로 돌려보낸다. (Gemini 모드의 UNAVAILABLE 과 같은 처리)
+#   (a) 문서 형태가 회의록·대화 같음 (doc_form): 줄 맨 앞의 '참석자 N'·'00:01' 표기가 PLAN_MAX_MEETING_MARKS 번 이상이거나,
+#       말투 문장(-거예요·-잖아요·-죠 등)이 PLAN_MIN_SPOKEN_SENTENCES 문장 이상이면서 전체의 PLAN_MAX_SPOKEN_RATIO 이상
+#   (b) 6개 항목 키워드(SECTION_KEYWORDS)가 글 전체에 나오는 항목이 PLAN_MIN_ITEM_WORDS 개 미만이면서,
+#       서로 다른 금액·비율 숫자(예: 1,200만 원, 35%)도 PLAN_MIN_NUMBERS 개 미만 (같은 값 반복은 1개로 센다)
+#  그 밖에는(항목 일부 누락, 숫자 부족) 차단하지 않고 끝까지 검토한다. 빠진 항목·값은 결과의 missing_items·재무 검산 안내로 알려 준다.
+#
+#  변경 이력: 이전에는 5개 신호(항목 키워드 4개 미만 / 핵심어 2종 미만 / 숫자 3개 미만 / 회의록 형태 / 모델이 찾은 항목 3개 미만) 중
+#   2개 이상이면 차단해서, 항목 2~3개가 통째로 빠진 기획서도 검토를 못 받았다.
+#   - PLAN_MIN_ITEM_WORDS 4→2 : 항목이 일부 빠졌다는 이유만으로 막지 않는다. 키워드가 2개 미만이고 숫자도 없을 때만 '기획서가 아님'으로 본다.
+#   - 핵심어(PLAN_CORE_TERMS)·모델이 찾은 항목 수(PLAN_MIN_MODEL_ITEMS)·신호 2개 이상(PLAN_FAIL_LIMIT)은 차단 기준에서 뺐다.
+#     (핵심어는 로그용 신호로만 남김. 항목이 모델에 안 잡힌 것은 '빠진 항목' 안내로 처리한다.)
 # ─────────────────────────────────────────
-PLAN_MIN_ITEM_WORDS = 4   # 3→4. 확인한 정상 기획서는 모두 6개 항목이 나와 여유가 크다
-PLAN_MIN_CORE_TERMS = 2
+PLAN_MIN_ITEM_WORDS = 2   # 4→2 (위 변경 이력 참고)
 PLAN_MIN_NUMBERS = 3
-PLAN_MIN_MODEL_ITEMS = 3
 PLAN_MAX_MEETING_MARKS = 5      # 줄 맨 앞 '참석자 N'·'00:01' 표기가 이만큼 이상이면 회의록 (영업시간 같은 문장 속 시간은 세지 않음)
 PLAN_MIN_SPOKEN_SENTENCES = 10  # 말투 비율은 문장이 이만큼 이상일 때만 본다 (짧은 글 오판 방지)
 PLAN_MAX_SPOKEN_RATIO = 0.3     # 말투 문장이 전체의 이 비율 이상이면 대화체 (기획서는 -합니다·-함 체라 거의 0)
-PLAN_FAIL_LIMIT = 2   # 위 기준 중 이만큼 이상 해당하면 사업계획서가 아닌 것으로 본다
-# 사업계획서에만 나오는 말 (상권·업종·사업 계획 같은 흔한 말은 일부러 뺐다)
+# 사업계획서에만 나오는 말 (상권·업종·사업 계획 같은 흔한 말은 일부러 뺐다). 지금은 로그용 신호로만 쓴다.
 PLAN_CORE_TERMS = ["사업 개요", "사업개요", "사업 아이템", "사업아이템", "창업 동기", "창업동기", "목표 고객", "경쟁", "차별화",
                    "초기 투자", "초기투자", "자금 조달", "자금조달", "손익분기", "마케팅 전략", "운영 계획", "객단가"]
 PLAN_NUMBER_PATTERN = re.compile(r"\d[\d,\.]*\s*(?:억\s*원|만\s*원|천\s*원|원|%|퍼센트)")
@@ -165,24 +174,58 @@ def plan_text_signals(text: str) -> dict[str, int | float]:
             "meeting_marks": meeting_marks, "spoken_ratio": spoken_ratio}
 
 
-def plan_failed_criteria(signals: dict, model_items: int | None = None) -> list[str]:
+def plan_failed_criteria(signals: dict) -> list[str]:
+    """사업계획서가 아니라고 볼 근거 목록. 비어 있지 않으면 차단한다. (a) doc_form  (b) item_words+numbers"""
     failed = []
-    if signals["item_words"] < PLAN_MIN_ITEM_WORDS:
-        failed.append("item_words")
-    if signals["core_terms"] < PLAN_MIN_CORE_TERMS:
-        failed.append("core_terms")
-    if signals["numbers"] < PLAN_MIN_NUMBERS:
-        failed.append("numbers")
     if signals["meeting_marks"] >= PLAN_MAX_MEETING_MARKS or signals["spoken_ratio"] >= PLAN_MAX_SPOKEN_RATIO:
         failed.append("doc_form")
-    if model_items is not None and model_items < PLAN_MIN_MODEL_ITEMS:
-        failed.append("model_items")
+    if signals["item_words"] < PLAN_MIN_ITEM_WORDS and signals["numbers"] < PLAN_MIN_NUMBERS:
+        failed.append("item_words+numbers")
     return failed
 
 
 def looks_like_business_plan(text: str) -> bool:
-    # 글자 신호(항목 키워드·핵심어·금액 숫자)만으로 본 간단한 판단. 모델·Gemini 를 부르지 않아서 빠르다.
-    return len(plan_failed_criteria(plan_text_signals(text))) < PLAN_FAIL_LIMIT
+    # 글자 신호(문서 형태·항목 키워드·금액 숫자)만으로 본 간단한 판단. 모델·Gemini 를 부르지 않아서 빠르다.
+    return not plan_failed_criteria(plan_text_signals(text))
+
+
+# 섞어 쓴 줄글 대응: 번호 제목이 없는 글에서 전체 문단이 SPLIT_MAX_PARAGRAPHS 개 미만이거나 한 문단이 SPLIT_MIN_SENTENCES 문장 이상이면
+# (여러 항목 내용이 한 문단에 섞여 문단 단위 분류가 어렵다) 그 문단을 문장 단위로 나눠 각각 분류한다.
+# 번호 제목이 있는 양식은 장 제목으로 항목을 배정하므로 건드리지 않는다. 20자(SPLIT_MIN_LEN) 미만 문장은 앞 문장에 붙인다.
+SPLIT_MAX_PARAGRAPHS = 6
+SPLIT_MIN_SENTENCES = 3
+SPLIT_MIN_LEN = 20
+
+
+def split_sentences(paragraph: str) -> list[str]:
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", paragraph.strip()) if p.strip()]
+    merged: list[str] = []
+    for part in parts:
+        if merged and len(part) < SPLIT_MIN_LEN:
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    if len(merged) > 1 and len(merged[0]) < SPLIT_MIN_LEN:   # 첫 문장이 짧으면 뒤 문장에 붙인다
+        merged[1] = f"{merged[0]} {merged[1]}"
+        merged = merged[1:]
+    return merged
+
+
+def split_mixed_prose(text: str, paragraphs: list[tuple[int | None, str, str]]):
+    """(문단 목록, 나눴는지). 장 양식이면 그대로 돌려준다."""
+    from app.util.report_plan_section_util import is_chapter_form
+    if is_chapter_form(text):
+        return paragraphs, False
+    few = len(paragraphs) < SPLIT_MAX_PARAGRAPHS
+    out, changed = [], False
+    for page, section, para in paragraphs:
+        sentences = split_sentences(para)
+        if len(sentences) > 1 and (few or len(sentences) >= SPLIT_MIN_SENTENCES):
+            out += [(page, section, s) for s in sentences]
+            changed = True
+        else:
+            out.append((page, section, para))
+    return out, changed
 
 
 def plan_unavailable_result() -> ReportAiResult:
@@ -191,39 +234,45 @@ def plan_unavailable_result() -> ReportAiResult:
     return ReportAiResult(llm=llm_output, prompt_version=MODEL_VERSION)
 
 
-async def analyze_report_with_model(text: str) -> ReportAiResult:
+async def analyze_report_with_model(text: str, unreadable_source: bool = False) -> ReportAiResult:
     # torch·transformers가 없는 환경에서도 서버가 켜지도록 모델 모드일 때만 불러온다
     from app.infrastructure.paragraph_model import predict_paragraphs
 
     paragraphs = split_report_paragraphs(text)
     if not paragraphs:
         raise ValueError("문단을 찾지 못했습니다")
+    paragraphs, sentence_split = split_mixed_prose(text, paragraphs)
+    if sentence_split:
+        print(f"[report_ai] 줄글이라 문장 단위로 나눠 분류함: 문단 {len(paragraphs)}개")
 
     # 사업계획서가 아닌 문서는 모델을 돌리기 전에 먼저 걸러낸다 (시간·Gemini 호출 절약)
     signals = plan_text_signals(text)
     failed = plan_failed_criteria(signals)
-    if len(failed) >= PLAN_FAIL_LIMIT:
+    if failed:
         print(f"[REPORT_NOT_PLAN] 사업계획서 아님(모델 호출 전) signals={signals} failed={failed}")
         return plan_unavailable_result()
 
     preds = await asyncio.to_thread(predict_paragraphs, [para for _, _, para in paragraphs])
     # 번호가 있는 장 제목("6. 위험 관리") 아래 문단·표 행은 그 장의 평가 항목으로 먼저 배정한다. 장 제목이 없거나 모호하면 모델 예측 그대로.
-    preds, overridden = assign_items_by_section(text, paragraphs, preds)
+    # 장 제목과 내용이 다른 항목이면(HEADING_MISMATCH) 그 문단은 모델이 예측한 항목으로 채점하고, 제목 쪽 항목은 내용 없음으로 본다
+    mismatches = find_heading_mismatches(text, paragraphs, preds)
+    keep_model = {i for m in mismatches for i in m["indices"]}
+    mismatch_items = {m["title_item"] for m in mismatches}
+    preds, overridden = assign_items_by_section(text, paragraphs, preds, keep_model)
     if overridden:
         print(f"[report_ai] 장 제목 기준으로 문단 {overridden}개의 항목을 모델 예측 대신 배정함")
     header_ctx = header_context_by_item(text)   # 문단 수에서 뺀 표 머리글 행 (항목 요소 확인의 문맥으로만 씀)
 
-    # 모델 결과까지 합쳐 한 번 더 확인 (문단이 잡힌 항목 수)
-    model_items = len({label for label, _ in preds if label in ITEM_KEY_ORDER})
-    failed = plan_failed_criteria(signals, model_items)
-    if len(failed) >= PLAN_FAIL_LIMIT:
-        print(f"[REPORT_NOT_PLAN] 사업계획서 아님(모델 호출 후) signals={signals} model_items={model_items} failed={failed}")
-        return plan_unavailable_result()
-    sections = " ".join(section for _, section, _ in paragraphs)
+    sections = " ".join(section for i, (_, section, _) in enumerate(paragraphs) if i not in keep_model)
+    chapter_form = is_chapter_form(text)
+    chapter_bodies = chapter_bodies_by_item(text)   # 20자 미만이라 문단에서 버려진 줄까지 포함한 장 본문 (ITEM_TOO_SHORT 판단용)
+    body_text = "\n".join(line for line in text.splitlines() if not line.startswith("[p."))   # 키워드 재확인용 글 전체
+    short_kinds: dict[str, str] = {}   # 문단은 못 찾았지만 내용은 있는 항목 (빠졌다고 단정하지 않는다): line=장 제목 아래 한 줄뿐 / keyword=키워드만 글에 있음
 
     items = []
     suggestions = []
     specific_counts = {}   # 항목별 구체적 문단 수 (핵심 강점 문구용)
+    item_texts: dict[str, list[str]] = {}   # 항목별 글 (notices 용): 분류된 문단, 없으면 장 제목 아래 본문 줄
     total_paragraphs = 0   # 6개 항목으로 분류된 문단 수 (총평용)
     for key in ITEM_KEY_ORDER:
         matched = [(page, para, prob) for (page, _, para), (label, prob) in zip(paragraphs, preds) if label == key]
@@ -235,6 +284,7 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
             count = 1
         score = specificity_to_score(count, len(specific))
         matched_texts = [m[1] for m in matched]
+        item_texts[key] = matched_texts or [ln for ln in chapter_bodies.get(key, "").split("\n") if ln.strip()]
         # 표의 '평가 의견': 갖춘 요소·빠진 요소를 짚은 한 문장 (규칙)
         item_summary = build_item_summary(key, ITEM_NAMES[key], matched_texts, len(specific), header_ctx.get(key))
 
@@ -255,10 +305,19 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
                                          best[1] if matched else None, header_ctx.get(key))
         gaps = build_item_gaps(key, ITEM_NAMES[key], matched_texts, len(specific), header_ctx.get(key))
 
-        if score == 1:
-            suggestions.append(Suggestion(priority="보통",
+        body_lines = [ln for ln in chapter_bodies.get(key, "").split("\n") if ln.strip()]
+        if score == 1 and key not in mismatch_items and body_lines:
+            short_kinds[key] = "line" if len(body_lines) == 1 else "lines"
+        elif score == 1 and key not in mismatch_items and not chapter_form and any(word in body_text for word in SECTION_KEYWORDS[key]):
+            # 번호 제목 양식이 아닌 글에서만: 장이 아예 없는 항목은 사업 요약 같은 곳에 단어가 나와도 '빠진 항목'이다
+            short_kinds[key] = "keyword"
+        if key in short_kinds:
+            suggestions.append(Suggestion(priority="보통", problem=f"{ITEM_NAMES[key]} 관련 내용이 짧습니다.",
+                                          action=short_guide(ITEM_NAMES[key])))
+        elif score == 1:   # 빠진 항목은 '높음' (무엇을 적을지는 missing_items 의 guide 와 같은 문장)
+            suggestions.append(Suggestion(priority="높음",
                                           problem=f"{ITEM_NAMES[key]} 관련 내용을 찾지 못했습니다.",
-                                          action=f"{ITEM_NAMES[key]} 내용을 추가해 주세요."))
+                                          action=f"{ITEM_NAMES[key]} 내용을 추가해 주세요. {missing_guide(key)}"))
 
         # 보통(3단계) 항목도 항목별 보완할 점(gaps) 중 첫 번째를 "낮음" 제안으로 올린다 (미흡 이하는 위에서 이미 제안함)
         if score == 3 and gaps:
@@ -286,7 +345,9 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
     if after_mismatch < before:
         profit.gaps.append("재무 검산에서 맞지 않는 수치가 있어 보통 등급까지만 인정됩니다 (재무 수치 검산 참고)")
     elif profit.score < before:
-        profit.gaps.append("재무 수치 대부분의 근거(세부 금액·산출 방식)가 없어 보통 등급까지만 인정됩니다")
+        missing_count = sum(1 for check in finance_checks if check.result == "근거 누락")
+        profit.gaps.append(f"재무 검산 {len(finance_checks)}개 중 {missing_count}개는 기획서에 값(세부 금액·산출 방식)이 없어 "
+                           f"보통 등급({PROFIT_MAX_SCORE_WHEN_MISMATCH * 20}점)까지만 인정됩니다. 부족한 값은 재무 수치 점검에서 확인하세요")
     merged = build_finance_suggestions(finance_checks) + llm_output.suggestions
     llm_output.suggestions = sorted(merged, key=lambda s: PRIORITY_ORDER[s.priority])
 
@@ -306,9 +367,14 @@ async def analyze_report_with_model(text: str) -> ReportAiResult:
     grades = build_grades(llm_output.items)
     total_score = calc_total_score(llm_output.items)
     total_grade = total_to_grade(total_score)
+    missing_items, weak_items, short_items = build_item_notices(llm_output.items, ITEM_NAMES, set(short_kinds))   # 안내만 만들고 점수는 그대로
+    finance_empty = finance_is_empty(llm_output.finance)
+    notices = build_notices(item_texts=item_texts, item_labels=ITEM_NAMES, mismatches=mismatches,
+                            finance_checks=finance_checks, unreadable_source=unreadable_source)
 
     return ReportAiResult(llm=llm_output, grades=grades, total_score=total_score, total_grade=total_grade,
-        finance_checks=finance_checks, prompt_version=MODEL_VERSION)
+        finance_checks=finance_checks, prompt_version=MODEL_VERSION, notices=notices, missing_items=missing_items, weak_items=weak_items, short_items=short_items,
+        finance_empty=finance_empty, finance_checklist=FINANCE_CHECKLIST if finance_empty else [])
 
 
 async def extract_finance_for_model(text: str, paragraphs: list[tuple[int | None, str, str]]) -> tuple[FinanceRaw, str]:

@@ -76,3 +76,16 @@ class AreaMismatchDTO(BaseModel):
     industry_mismatch: bool
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+# 409 응답 data (상권 연결 없이 시작하는데 기획서의 항목·재무 내용이 부족할 때). 키는 명세대로 snake_case 그대로 내린다
+class PlanItemStatusDTO(BaseModel):
+    key: str
+    label: str
+    enough: bool
+
+
+class PlanInsufficientDTO(BaseModel):
+    kind: str = "plan_insufficient"
+    items: list[PlanItemStatusDTO]
+    finance_note: str | None = None

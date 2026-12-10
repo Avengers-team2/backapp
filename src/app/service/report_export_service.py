@@ -17,6 +17,8 @@ from app.schema.report_export_schema import (
     ReportResultDTO,
     ReportResultFinanceDTO,
     ReportResultItemDTO,
+    ReportResultItemNoticeDTO,
+    ReportResultNoticeDTO,
     ReportResultSuggestionDTO,
 )
 from app.schema.report_ai_schema import ReportAiResult
@@ -24,6 +26,7 @@ from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
 from app.service.report_job_service import IMAGE_FILE_TYPES, _region_label
 from app.util.report_analysis_util import analysis_score, industry_name
 from app.util.report_area_indicator_util import build_key_indicators
+from app.util.report_finance_util import finance_missing_summary
 from app.util.report_pdf_util import ITEM_LABELS
 from app.util.trdar_util import find_trdar
 from app.util.report_score_util import item_score, total_grade
@@ -183,6 +186,13 @@ class ReportExportService:
                 ReportResultFinanceDTO(**c.model_dump(), **fit_by_label.get(c.label, {}))
                 for c in result.finance_checks
             ],
+            notices=[ReportResultNoticeDTO(**n.model_dump()) for n in result.notices],
+            missing_items=[ReportResultItemNoticeDTO(**m.model_dump()) for m in result.missing_items],
+            short_items=[ReportResultItemNoticeDTO(**w.model_dump()) for w in result.short_items],
+            weak_items=[ReportResultItemNoticeDTO(**w.model_dump()) for w in result.weak_items],
+            finance_empty=result.finance_empty,
+            finance_checklist=result.finance_checklist,
+            finance_missing_summary=finance_missing_summary(result.finance_checks),
             final_opinion=llm.final_opinion,
             pdf_file_name=os.path.basename(export.export_file_path),
             pdf_size=pdf_size,

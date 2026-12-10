@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from typing import Literal
 
 priority: Literal["높음", "보통", "낮음"]
@@ -120,6 +120,18 @@ class FinanceRaw(BaseModel):
         default=None,
         description="기획서에 적힌 손익분기 월 매출(원). 직접 계산하지 말 것, 금액이 아니면(예: 하루 고객 수만 적힘) null",
     )
+    break_even_quantity: int | None = Field(
+        default=None,
+        description="손익분기를 매출이 아니라 하루 판매량으로 적은 값(예: '손익분기 하루 40잔' → 40). 없으면 null",
+    )
+    break_even_unit: str | None = Field(
+        default=None,
+        description="break_even_quantity 의 단위(잔·명·건·개 등). 원문 그대로, 없으면 null",
+    )
+    fixed_cost_total: int | None = Field(
+        default=None,
+        description="기획서에 '월 고정비 ○○원'으로 적힌 값(원). 직접 더하지 말 것, 없으면 null",
+    )
 
 
 # ─────────────────────────────────────────
@@ -207,6 +219,36 @@ class FinanceCheck(BaseModel):
     original: str | None = None # 원문 수치 (표에 그대로 보여줄 글자)
     formula: str | None = None  # 계산식 문자열 (예: "3,000 + 2,500 + 1,200 + 300 = 7,000만 원")
     result: CheckResult
+    # 근거 누락일 때만 채운다 (예전 결과에는 없어서 기본값은 비어 있음)
+    missing_inputs: list[str] = Field(default_factory=list)   # 기획서에 실제로 없는 입력 이름 (예: ["하루 고객 수", "월 영업일"])
+    missing_note: str | None = None   # 무엇이 없어 검산하지 못했고 어떻게 적으면 되는지 안내 문장
+
+
+NoticeType = Literal["ITEM_MISSING", "ITEM_TOO_SHORT", "NO_NUMBERS", "HEADING_MISMATCH", "FINANCE_MISSING", "FINANCE_MISMATCH",
+                     "UNREADABLE_CONTENT"]
+
+
+class Notice(BaseModel):
+    """기획서 내용 부족·불일치 안내 한 건 (결과 화면·팝업용)."""
+    model_config = ConfigDict(populate_by_name=True)
+
+    type: NoticeType
+    item_key: ItemKey | None = None   # 항목에 관한 안내일 때만
+    # 평가 항목 이름 또는 재무 검산 항목 이름. 예전 결과는 이 값이 "label"로 저장돼 있어 둘 다 읽는다
+    target: str = Field(validation_alias=AliasChoices("target", "label"))
+    message: str                      # 무엇이 부족한지 한 문장
+    guide: str = ""                   # 어떻게 보완하면 되는지 한 문장
+
+    @property
+    def label(self) -> str:           # 예전 코드(PDF)가 읽는 이름
+        return self.target
+
+
+class ItemNotice(BaseModel):
+    """평가 항목 중 기획서에서 빠졌거나(missing_items) 근거가 약한(weak_items) 항목과, 보완 안내 한 문장."""
+    item_key: ItemKey
+    label: str
+    guide: str
 
 
 class ReportAiResult(BaseModel):
@@ -216,3 +258,10 @@ class ReportAiResult(BaseModel):
     total_grade: Grade | None = None            # 종합 등급 (80↑ 우수 / 60~79 보통 / 40~59 미흡 / 40 미만 매우 미흡)
     finance_checks: list[FinanceCheck] = Field(default_factory=list)
     prompt_version: str = "v3"
+    # 아래는 모델 모드 검토에서만 채운다. 예전 결과에는 없으므로 기본값은 "없음"이고, 없을 때 화면·PDF는 이전과 같게 나온다.
+    notices: list[Notice] = Field(default_factory=list)             # 유형별 안내 통합 목록 (화면·PDF·팝업은 이것만 본다)
+    missing_items: list[ItemNotice] = Field(default_factory=list)   # 관련 문단이 0개인 항목 (1단계 20점으로 채점됨)
+    short_items: list[ItemNotice] = Field(default_factory=list)     # 문단은 못 찾았지만 항목 키워드는 글에 있음 (한두 문장뿐이라 평가 어려움)
+    weak_items: list[ItemNotice] = Field(default_factory=list)      # 문단은 있으나 구체적인 문단이 0개인 항목 (2단계)
+    finance_empty: bool = False                                      # 재무 값이 하나도 없음 → 검산 7행 대신 안내 박스
+    finance_checklist: list[str] = Field(default_factory=list)       # finance_empty 일 때 기획서에 적어야 할 값 목록

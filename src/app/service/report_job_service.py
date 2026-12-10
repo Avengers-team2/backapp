@@ -21,7 +21,7 @@ from app.repository.report_export_repository import ReportExportRepository
 from app.repository.report_job_repository import ReportJobRepository, get_report_job_repository
 from app.schema.common_schema import PageResponseDTO
 from app.schema.report_compare_schema import AreaCompareRow, AreaComparison, AreaCompareHighlight, AreaCompareInsight
-from app.schema.report_job_schema import AreaMismatchDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
+from app.schema.report_job_schema import AreaMismatchDTO, PlanInsufficientDTO, ReportAnalysisOptionDTO, ReportJobResponseDTO, ReportStartResponseDTO
 from app.service.report_ai_service import MODEL_VERSION, PRIORITY_ORDER, analyze_report, looks_like_business_plan
 from app.service.report_narrative_service import write_final_opinion
 from app.service.s3_service import AWS_S3_BUCKET, S3Service, get_s3_service
@@ -36,6 +36,7 @@ from app.util.report_pdf_util import build_report_pdf
 from app.util.report_finance_fit_util import build_finance_fit
 from app.util.report_score_util import apply_area_adjustment, apply_finance_cap, apply_verification_caps
 from app.util.report_text_util import extract_report_text, has_enough_text
+from app.util.report_unreadable_util import has_unreadable_signal
 from app.util.trdar_util import find_trdar
 
 log = ensure_log_output(logging.getLogger(__name__))
@@ -280,7 +281,8 @@ async def run_report_review(report_job_id: int, s3_service: S3Service) -> None:
 
             # 2단계: AI 검토 (Gemini)
             await repo.update_status(report_job_id, ReportStatus.AI_REVIEW)
-            result = await analyze_with_retry(text)
+            unreadable_source = await asyncio.to_thread(has_unreadable_signal, content, job.report_job_file_type, text)
+            result = await analyze_with_retry(text, unreadable_source)
 
             if result.llm.status == "UNAVAILABLE":
                 raise ReviewFailed(f"{result.llm.unavailable_reason}\n{result.llm.guide}".strip()   # 사유와 안내는 줄을 나눠 보여 준다
@@ -476,6 +478,12 @@ class AreaMismatch(Exception):
         self.data = data
 
 
+# 상권 연결 없이 시작하는데 기획서 내용이 부족할 때 (api에서 409 + data로 변환)
+class PlanInsufficient(Exception):
+    def __init__(self, data: PlanInsufficientDTO):
+        self.data = data
+
+
 # 화면에 그대로 보여 줄 실패 사유가 있는 경우
 class ReviewFailed(Exception):
     pass
@@ -496,16 +504,16 @@ def is_gemini_quota(e: Exception) -> bool:
 
 
 # Gemini 검토 호출 (503이면 15초 → 30초 → 60초 기다렸다가 다시 시도, 그 외 오류는 바로 실패)
-async def analyze_with_retry(text: str):
+async def analyze_with_retry(text: str, unreadable_source: bool = False):
     for delay in GEMINI_BUSY_RETRY_DELAYS:
         try:
-            return await analyze_report(text)
+            return await analyze_report(text, unreadable_source)
         except Exception as e:
             if not is_gemini_busy(e):
                 raise
             print(f"[report] Gemini 혼잡(503) → {delay}초 뒤 다시 시도")
             await asyncio.sleep(delay)
-    return await analyze_report(text)   # 마지막 시도 (실패하면 그대로 오류)
+    return await analyze_report(text, unreadable_source)   # 마지막 시도 (실패하면 그대로 오류)
 
 
 # 실패 원인에 맞는 안내 문구 (오류 화면·상태 조회에 그대로 표시)
