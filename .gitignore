@@ -107,7 +107,8 @@ src/app/data/analysis_input/brand_cache.json
 src/app/data/brand_cache.json
 
 # ML 모델 가중치/피처 (용량 큼, 커밋 금지)
-src/app/weight/
+src/app/weights/
+src/app/weights/klue_roberta_paragraph_exp4
 src/app/data/analysis/*.pth
 src/app/data/analysis/*.csv
 src/app/data/analysis_back/
