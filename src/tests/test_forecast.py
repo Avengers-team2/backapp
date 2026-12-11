@@ -150,7 +150,7 @@ class ScoringTest(unittest.TestCase):
         items = self._items()
         comp = items["경쟁 환경"]
         self.assertTrue(0 <= comp["점수"] <= 100)
-        self.assertIn("같은 업종이 있는 다른 행정동", comp["근거"])
+        self.assertIn("같은 업종이 있는 다른 상권", comp["근거"])
         stab = items["상권 안정성"]
         self.assertTrue(0 <= stab["점수"] <= 100)
         self.assertIn("서울 평균", stab["근거"])

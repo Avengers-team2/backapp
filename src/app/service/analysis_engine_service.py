@@ -44,7 +44,7 @@ MODEL_TAG = "model4_15"
 LIVE_DIR = APP_DIR / "data" / "analysis_result" / "live"
 
 # analysis 테이블에 저장하는 모델 버전 (30자 이내). 이 값이 다르면 옛 결과로 보고 다시 계산한다.
-MODEL_VERSION = "forecast-07c-v20"  # v20: 정보판·점수는 최신 분기 줄만 사용 (분기 중복 제거), 다른 업종 폐업률도 계산값 사용. v19: 경쟁 점수 = 행정동 순위 점수와 점포당 유동인구 점수의 평균. v18:정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
+MODEL_VERSION = "forecast-07c-v24"  # v24: 예측·실제·주변 매출을 모두 가게 1곳당(÷ 점포 수)으로 통일, 주변 기준은 중간값. v23: 매출 잠재력 근거에서 주변 매출 비교 줄 제거. v22: 주변 같은 업종 매출 기준을 평균 → 중간값으로 변경 (대형 상권이 평균을 끌어올림). v21: 매출 잠재력 점수·예측 매출 근거를 화면 '예측 매출'과 같은 기준(실제 × 증감 비율)으로 계산, 주변 평균 % 비교 문구 제거, 경쟁 점수를 상권 단위로 변경. v20: 정보판·점수는 최신 분기 줄만 사용 (분기 중복 제거), 다른 업종 폐업률도 계산값 사용. v19: 경쟁 점수 = 행정동 순위 점수와 점포당 유동인구 점수의 평균. v18:정보판 개업률·폐업률을 개업(폐업) 점포 수 ÷ 점포 수 × 100 으로 직접 계산 (profile 의 반올림 값 사용 안 함). v17: ×100 제거. v15: 모델 최종모델4·15로 교체 (최근 분기 가중치 학습). v14: 고객층(연령 10년 단위·비선택 구간 0.3 반영), 안정성(서울 평균 대비 비율), 근거 문장 정리. v13: 시간대 점수에 경쟁 감점 반영. v12: 위험·개선 문장 추가. v11: analysis_result_detail 추가. v10: 예산 금액 10만원 단위 표기. v9: 정보판(info_panel), 참고 매출 추가. v8: 예산 = 보증금(12개월)+인테리어+권리금, 점수 구간 변경. v7: 매출 근거에 주변 평균, 예산 문구. v6: 시간대=유동인구, 고객층=업종 평균 비교, 총점 가중 평균 (옛 결과는 다시 계산한다)
 
 # 점수 구간 기준. 팀이 정하기 전까지 비워 둔다. (항목별 몇 % 이상이면 몇 점인지)
 SCORE_CRITERIA: dict = {}
@@ -858,11 +858,12 @@ def neighbor_condition_avg(context_data, trdar: int, industry: str, cond: Condit
         for area_code, dong in others.items():
             if not matches(dong):
                 continue
-            value = condition_actual(area_code, industry, cond)
+            value = per_store(condition_actual(area_code, industry, cond), area_code, industry)
             if value is not None:
                 values.append(value)
         if values:
-            return int(round(sum(values) / len(values))), f"{label} 상권 {len(values)}곳"
+            # 가게 1곳당 매출의 중간값 (상권 크기 차이와 큰 상권의 영향을 줄이려고 평균 대신 중간값)
+            return int(round(statistics.median(values))), f"{label} 상권 {len(values)}곳"
     return None, None
 
 
@@ -1120,22 +1121,39 @@ def _top_percent(values: dict, my_key) -> float:
     return (greater + 1) / len(values) * 100
 
 
-def sales_potential(repo: PredictionRepository, trdar: int, group: str, cond: Condition,
+def per_store(value: float | None, trdar, industry: str) -> float | None:
+    """상권 전체 금액 → 가게 1곳당 금액 (÷ 이 상권·소분류의 점포 수). 점포 수가 없으면 None."""
+    if value is None:
+        return None
+    row = _latest_rows().get((str(trdar), industry))
+    stores = row.get("점포_수") if row else None
+    if stores is None or stores != stores or float(stores) <= 0:
+        return None
+    return float(value) / float(stores)
+
+
+def adjusted_sales_sums(raw_sums: dict[int, float], industry: str, cond: Condition) -> dict[int, float]:
+    """상권별 가게 1곳당 예측 매출을 화면의 '예측 매출'과 같은 방식으로 맞춘다:
+    기준 분기 실제 매출 × 과거 증감 비율 (÷ 점포 수). 증감 비율이 없으면 모델 값을 쓴다."""
+    adjusted: dict[int, float] = {}
+    for trdar, raw in raw_sums.items():
+        actual = condition_actual(trdar, industry, cond)
+        ratio = growth_ratio(trdar, industry)
+        value = actual * ratio if actual is not None and ratio is not None else raw
+        value = per_store(value, trdar, industry)
+        if value is not None:
+            adjusted[trdar] = value
+    return adjusted
+
+
+def sales_potential(sums: dict[int, float], trdar: int,
                     neighbor_avg: int | None = None, neighbor_basis: str | None = None) -> dict:
-    sums = repo.group_area_sums(group, cond)
     if trdar not in sums:
         return _item("매출 잠재력", None, None, "이 상권의 예측 데이터가 없습니다.")
     count = len(sums)
     mine = sums[trdar]
     top = _top_percent(sums, trdar)
-    if neighbor_avg is None or neighbor_avg <= 0:
-        compare = "주변 같은 업종 가게의 실제 매출 데이터가 없어서 비교하지 못했습니다."
-    else:
-        diff = (mine / neighbor_avg - 1) * 100
-        compare = (f"주변 같은 업종 가게의 실제 분기 매출 평균은 {_won(neighbor_avg)}이고, "
-                   f"예측 매출은 그보다 {abs(diff):.0f}% {'높습니다' if diff >= 0 else '낮습니다'}. "
-                   f"비교 대상은 {neighbor_basis or '주변 상권'}입니다.")
-    basis = f"같은 업종 상권 {count}곳 중 상위 {top:.1f}%입니다. 이 상권의 예측 매출은 {_won(mine)}입니다. {compare}"
+    basis = f"같은 업종 상권 {count}곳 중 상위 {top:.1f}%입니다. 이 상권에서 가게 1곳의 예측 매출은 {_won(mine)}입니다."
     return _item("매출 잠재력", _percentile_below(sums, trdar), basis)
 
 
@@ -1344,32 +1362,35 @@ COMP_RANK_WEIGHT = 0.3  # 경쟁 환경 점수에서 행정동 점포 수 순위
 
 
 def competition(context_data: ContextData | None, trdar: int, group: str, industry: str | None = None) -> dict:
-    """같은 행정동 같은 소분류(industry)의 점포 수를 행정동끼리 비교한다. 점포가 적을수록 점수가 높다.
+    """같은 상권 같은 소분류(industry)의 점포 수를 상권끼리 비교한다. 점포가 적을수록 점수가 높다.
     점수가 낮으면 주변에 비슷한 상권이 많다는 뜻이고, 매출 잠재력·시간대 점수를 깎는 데 쓴다.
-    industry 가 없으면 예전처럼 업종 묶음 단위로 센다."""
+    industry 가 없으면 예전처럼 업종 묶음 단위로 센다. 두 경우 모두 상권 단위다."""
     name = "경쟁 환경"
     if context_data is None:
         return _item(name, None, None, UNAVAILABLE_REASON[name])
-    area = context_data.by_area_group.get((str(trdar), group))
-    if area is None or area.dong_code is None:
-        return _item(name, None, None, "이 상권의 행정동 정보가 없어 점수를 내지 않았습니다.")
-    dong = area.dong_code
+    key = str(trdar)
+    area = context_data.by_area_group.get((key, group))
+    if area is None:
+        return _item(name, None, None, "이 상권의 업종 정보가 없어 점수를 내지 않았습니다.")
     if industry is not None:
-        counts = {dong_code: store_count for (dong_code, item_code), store_count in context_data.dong_code_totals.items() if item_code == industry}
+        counts: dict[str, int] = {}
+        for row in context_data.rows_by_industry.get(industry, []):
+            trdar_key = str(row["trdar_cd"])
+            counts[trdar_key] = counts.get(trdar_key, 0) + row["store_count"]
     else:
-        counts = {dong_code: store_count for (dong_code, item_group), store_count in context_data.dong_store_totals.items() if item_group == group}
-    if dong not in counts:
-        return _item(name, None, None, "같은 행정동의 같은 업종 점포 수 데이터가 없습니다.")
-    mine = counts[dong]
-    below = _percentile_below(counts, dong)  # 나보다 점포가 적은 행정동 비율
+        counts = {area_key: other.store_count for (area_key, area_group), other in context_data.by_area_group.items() if area_group == group}
+    if key not in counts:
+        return _item(name, None, None, "이 상권의 같은 업종 점포 수 데이터가 없습니다.")
+    mine = counts[key]
+    below = _percentile_below(counts, key)  # 나보다 점포가 적은 상권 비율
     base = 100 - below
     if below >= 50:
-        basis = (f"선택한 상권이 속한 행정동에는 비슷한 업종의 점포가 {mine}개 있습니다. "
-                 f"같은 업종이 있는 다른 행정동과 비교하면 점포가 많은 편입니다. "
+        basis = (f"선택한 상권에는 같은 업종 점포가 {mine}개 있습니다. "
+                 f"같은 업종이 있는 다른 상권과 비교하면 점포가 많은 편입니다. "
                  f"주변에 같은 업종이 많으면 손님을 나눠 가져야 하므로, 경쟁이 힘들 수 있습니다.")
     else:
-        basis = (f"선택한 상권이 속한 행정동에는 비슷한 업종의 점포가 {mine}개 있습니다. "
-                 f"같은 업종이 있는 다른 행정동과 비교하면 점포가 적은 편입니다. "
+        basis = (f"선택한 상권에는 같은 업종 점포가 {mine}개 있습니다. "
+                 f"같은 업종이 있는 다른 상권과 비교하면 점포가 적은 편입니다. "
                  f"경쟁 부담이 상대적으로 작아, 자리를 잡기 수월할 수 있습니다.")
     # 점포당 유동인구 가점: 같은 업종 묶음 상권 중 점포 한 곳이 맡는 유동인구가 많을수록 최대 COMP_TRAFFIC_BONUS_MAX 점
     if industry is not None:
@@ -1436,18 +1457,20 @@ def stability(context_data: ContextData | None, trdar: int, group: str) -> dict:
 def evaluate_items(repo: PredictionRepository, trdar: int, industry: str, group: str, cond: Condition,
                    context_data: ContextData | None = None, budget_max: int | None = None,
                    store_size: str | None = None, neighbor_avg: int | None = None,
-                   neighbor_basis: str | None = None) -> list[dict]:
-    """표의 항목 순서대로 6개 결과를 돌려준다. 예측 표는 소분류(industry), 상권 통계 기준은 묶음(group)을 쓴다."""
+                   neighbor_basis: str | None = None, sales_sums: dict[int, float] | None = None) -> list[dict]:
+    """표의 항목 순서대로 6개 결과를 돌려준다. 예측 표는 소분류(industry), 상권 통계 기준은 묶음(group)을 쓴다.
+    sales_sums: 상권별 예측 매출 (화면 '예측 매출'과 같은 기준). 없으면 모델 값을 쓴다."""
+    if sales_sums is None:
+        sales_sums = repo.group_area_sums(industry, cond)
     items = [
-        sales_potential(repo, trdar, industry, cond, neighbor_avg, neighbor_basis),
+        sales_potential(sales_sums, trdar, neighbor_avg, neighbor_basis),
         budget_fit(context_data, trdar, group, budget_max, store_size),
         competition(context_data, trdar, group, industry),
         customer_fit(repo, trdar, industry, cond),
         time_fit(context_data, trdar, group, cond),
         stability(context_data, trdar, group),
     ]
-    sums = repo.group_area_sums(industry, cond)
-    predicted = sums.get(trdar)
+    predicted = sales_sums.get(trdar)
     sales_above_avg = bool(neighbor_avg and neighbor_avg > 0 and predicted is not None and predicted >= neighbor_avg)
     _apply_demand_boost(items, predicted, neighbor_avg)
     return _apply_competition(items, sales_above_avg)
@@ -1649,15 +1672,17 @@ def run_forecast(data: ForecastInput, cond: Condition, context_data=None, model=
 
     total, count = repo.area_sum(data.trdar_cd, industry, cond)
     total = max(total, 0.0)
+    total = per_store(total, data.trdar_cd, industry) or 0.0  # 가게 1곳당 모델 예측
 
     neighbor_avg, neighbor_basis = neighbor_condition_avg(context_data, data.trdar_cd, industry, cond)
 
+    sales_sums = adjusted_sales_sums(repo.group_area_sums(industry, cond), industry, cond)
     items = evaluate_items(repo, data.trdar_cd, industry, group, cond, context_data=context_data, budget_max=data.budget_max,
                            store_size=data.store_size, neighbor_avg=neighbor_avg,
-                           neighbor_basis=neighbor_basis)
+                           neighbor_basis=neighbor_basis, sales_sums=sales_sums)
     score = total_score(items=items)
     result = _response("정상", data.trdar_cd, group, labels, int(round(total)), neighbor_avg, count, score, items)
-    own_actual = condition_actual(data.trdar_cd, industry, cond)
+    own_actual = per_store(condition_actual(data.trdar_cd, industry, cond), data.trdar_cd, industry)  # 가게 1곳당
     result["기준_분기_실제_매출"] = int(round(own_actual)) if own_actual is not None else None
     # 예측 합계: 과거 분기 증감 비율(past_quarters.json)을 기준 분기 실제 매출(선택 조건 기준)에 곱한다. 데이터가 없으면 모델 값을 쓴다
     result["모델_예측_합계"] = result["예측_매출_합계"]
@@ -1667,13 +1692,13 @@ def run_forecast(data: ForecastInput, cond: Condition, context_data=None, model=
         result["예측_방식"] = "과거 분기 증감 비율"
     from app.util.industry_map_util import label_by_code
     industry_label = label_by_code(industry) or industry
-    result["예측_매출_설명"] = f"이 상권에서 사용자가 고른 업종({industry_label})이 다음 3개월에 벌 것으로 모델이 예측한 값 (선택 조건 기준)"
-    result["기준_분기_실제_매출_설명"] = f"이 상권에서 같은 업종({industry_label})이 기준 분기(최근 3개월)에 실제로 번 값 (선택 조건 기준)"
+    result["예측_매출_설명"] = f"이 상권에서 {industry_label} 가게 1곳이 다음 3개월에 벌 것으로 예측한 매출 (선택 조건 기준, 점포 수로 나눈 값)"
+    result["기준_분기_실제_매출_설명"] = f"이 상권에서 {industry_label} 가게 1곳이 기준 분기(최근 3개월)에 실제로 번 매출 (선택 조건 기준, 점포 수로 나눈 값)"
 
-    # 서울 전체 같은 업종 상권 중 이 상권의 순위 (실제 매출, 같은 조건 기준). 주변 평균 대신 보여준다.
+    # 서울 전체 같은 업종 상권 중 이 상권의 순위 (가게 1곳당 실제 매출, 같은 조건 기준).
     seoul_vals = {}
     for row in (context_data.rows_by_industry.get(industry, []) if context_data is not None else []):
-        value = condition_actual(str(row["trdar_cd"]), industry, cond)
+        value = per_store(condition_actual(str(row["trdar_cd"]), industry, cond), str(row["trdar_cd"]), industry)
         if value is not None:
             seoul_vals[str(row["trdar_cd"])] = value
     if own_actual is not None and str(data.trdar_cd) in seoul_vals:
