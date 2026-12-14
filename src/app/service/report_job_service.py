@@ -124,6 +124,20 @@ class ReportJobService:
                     log.info("[검토 시작] 비교할 수 없는 상권이라 연결 없이 진행 job=%s analysis_id=%s 사유=%s",
                              report_job_id, analysis_id, reason)
                     analysis_id = None
+
+        # 같은 파일·같은 상권 연결로 이미 끝난 검토가 있으면 새로 검토하지 않고 그 결과를 돌려준다.
+        # 방금 올린 요청은 지워서 마이페이지 목록에 같은 기록이 두 번 남지 않게 한다.
+        if job.report_job_file_hash:
+            done = await self.report_job_repo.find_completed_same(
+                user_id, job.report_job_file_hash, analysis_id, report_job_id
+            )
+            if done is not None:
+                log.info("[검토 시작] 같은 파일·상권으로 끝난 검토 재사용 job=%s → 기존 job=%s", report_job_id, done.report_job_id)
+                await self.delete_job(user_id, report_job_id)
+                response = ReportStartResponseDTO.model_validate(done)
+                response.reused = True
+                return response
+
         if analysis_id is not None:
             notices = await self._check_linked_analysis(user_id, job, analysis_id, force)
             # 불일치 검사를 통과했으니 어떤 상권 분석과 연결했는지 저장한다. (결과 화면의 상권 비교용)

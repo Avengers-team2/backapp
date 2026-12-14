@@ -96,7 +96,9 @@ async def start_report_job(
             data=e.data.model_dump()
         )
         return JSONResponse(status_code=status.HTTP_409_CONFLICT, content=insufficient.model_dump())
-    background_tasks.add_task(run_report_review, report_job_id, report_job_service.s3_service)
+    # 이미 끝난 검토를 재사용한 경우는 백그라운드 검토를 돌리지 않는다
+    if not job.reused:
+        background_tasks.add_task(run_report_review, report_job_id, report_job_service.s3_service)
 
     return ApiResponseDTO(
         success=True,

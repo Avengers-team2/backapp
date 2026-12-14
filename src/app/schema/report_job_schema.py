@@ -40,6 +40,7 @@ class ReportJobResponseDTO(BaseModel):
 # 검토 시작(202) 응답: 기존 job 필드 + 안내 문구 (없으면 빈 배열)
 class ReportStartResponseDTO(ReportJobResponseDTO):
     area_notices: list[str] = Field(default_factory=list)
+    reused: bool = False   # True면 같은 파일·같은 상권으로 끝난 검토를 그대로 돌려준 것 (report_job_id는 그 검토 번호)
 
 
 # 검토 시작 요청 (본문은 선택. 상권 분석을 연결할 때만 보낸다)
