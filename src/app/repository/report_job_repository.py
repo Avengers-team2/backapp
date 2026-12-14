@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from fastapi import Depends
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, exists, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enum.report_enum import ReportStatus
@@ -112,6 +112,32 @@ class ReportJobRepository:
         )
         await self.db.execute(query)
         await self.db.commit()
+
+    # 9. 같은 파일·같은 상권 연결로 이미 끝난 검토 (가장 최근 1건, 결과가 저장된 것만)
+    #    같은 기획서를 다시 올리면 새로 검토하지 않고 이 결과를 보여 준다 (상권 분석의 같은 입력 재사용과 같은 방식)
+    async def find_completed_same(
+        self, user_id: int, file_hash: str, analysis_id: int | None, exclude_job_id: int
+    ) -> ReportJob | None:
+        same_analysis = (
+            ReportJob.report_job_analysis_id.is_(None) if analysis_id is None
+            else ReportJob.report_job_analysis_id == analysis_id
+        )
+        has_export = exists().where(ReportExport.report_job_id == ReportJob.report_job_id)
+        query = (
+            select(ReportJob)
+            .where(
+                ReportJob.user_id == user_id,
+                ReportJob.report_job_file_hash == file_hash,
+                same_analysis,
+                ReportJob.report_job_status == ReportStatus.COMPLETED,
+                ReportJob.report_job_id != exclude_job_id,
+                has_export,
+            )
+            .order_by(ReportJob.report_job_completed_at.desc())
+            .limit(1)
+        )
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
 
 
 # 주입 팩토리 메서드
